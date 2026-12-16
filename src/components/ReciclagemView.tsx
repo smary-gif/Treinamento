@@ -29,6 +29,7 @@ import type {
   TraineeQuestionShuffled,
 } from '../types';
 import { norm, pad, shuffleArray } from '../utils/helpers';
+import { canonicalMapMergeAll, mergeReciclagemProgress } from '../utils/persistenceMerge';
 import { ClickCannabisLogo } from './ClickCannabisLogo';
 import { StatusBadge } from './StatusBadge';
 
@@ -111,7 +112,9 @@ export function ReciclagemView({
     reciclagemAccessOverrides[canonicalPersonKey(activeCollaborator)] === 'unlocked';
 
   const current: ReciclagemPersonProgress =
-    reciclagemByPerson[activeCollaborator] || EMPTY_RECICLAGEM_PROGRESS(activeCollaborator);
+    canonicalMapMergeAll(reciclagemByPerson, activeCollaborator, canonicalPersonKey, (acc, cur) =>
+      mergeReciclagemProgress(acc, cur)
+    ) || EMPTY_RECICLAGEM_PROGRESS(activeCollaborator);
   const summary = useMemo(() => computeReciclagemStatus(current), [current]);
 
   const [tab, setTab] = useState<ReciclagemTab>('trilha');
@@ -300,7 +303,10 @@ export function ReciclagemView({
     const q = norm(searchTerm.trim());
     return collaborators
       .map((name) => {
-        const rec = reciclagemByPerson[name] || EMPTY_RECICLAGEM_PROGRESS(name);
+        const rec =
+          canonicalMapMergeAll(reciclagemByPerson, name, canonicalPersonKey, (acc, cur) =>
+            mergeReciclagemProgress(acc, cur)
+          ) || EMPTY_RECICLAGEM_PROGRESS(name);
         const st = computeReciclagemStatus(rec);
         return { name, rec, st };
       })
@@ -327,7 +333,11 @@ export function ReciclagemView({
   const veteranTotal = useMemo(
     () =>
       collaborators.filter((n) => {
-        const t = (reciclagemByPerson[n] || EMPTY_RECICLAGEM_PROGRESS(n)).tenure;
+        const t = (
+          canonicalMapMergeAll(reciclagemByPerson, n, canonicalPersonKey, (acc, cur) =>
+            mergeReciclagemProgress(acc, cur)
+          ) || EMPTY_RECICLAGEM_PROGRESS(n)
+        ).tenure;
         return t === 'veterana_1a' || t === 'plena_6m';
       }).length,
     [collaborators, reciclagemByPerson]

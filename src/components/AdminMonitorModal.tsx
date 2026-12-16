@@ -28,6 +28,7 @@ import {
   EQUIPE,
   RECICLAGEM_MIN,
   TRAIN_DEPTS,
+  TRILHA_STAGES,
   TRN_MAXT,
   TRN_MIN,
 } from '../data/defaults';
@@ -51,7 +52,18 @@ import {
   getCollaboratorOpMessages,
 } from '../utils/evaluation';
 import { initials, isConversationClosed, norm } from '../utils/helpers';
+import {
+  canonicalMapMergeAll,
+  mergeCronoRecords,
+  mergePatientCaseLists,
+  mergeReciclagemProgress,
+  mergeSimEvaluations,
+  mergeTraineeProgress,
+  mergeTrilhaStore,
+} from '../utils/persistenceMerge';
 import { StatusBadge } from './StatusBadge';
+
+const ALL_TRILHA_ITEM_IDS = TRILHA_STAGES.flatMap((s) => s.items.map(([id]) => id));
 
 interface AdminMonitorModalProps {
   open: boolean;
@@ -157,14 +169,20 @@ export function AdminMonitorModal({
     : collaborators[0] || activeCollaborator;
 
   const allRespondedPatients = useMemo(() => {
-    const savedForPerson = simRespondedCasesByPerson[inspectedPerson] || [];
+    const savedForPerson =
+      canonicalMapMergeAll(
+        simRespondedCasesByPerson,
+        inspectedPerson,
+        canonicalPersonKey,
+        (acc, cur) => mergePatientCaseLists(acc || [], cur)
+      ) || [];
     const byId = new Map<string, PatientCase>();
     savedForPerson.forEach((p) => {
       if (p?.id && getCollaboratorOpMessages(p.msgs).length > 0) {
         byId.set(p.id, p);
       }
     });
-    if (inspectedPerson === activeSimTesterName) {
+    if (canonicalPersonKey(inspectedPerson) === canonicalPersonKey(activeSimTesterName)) {
       patients.forEach((p) => {
         const liveOps = getCollaboratorOpMessages(p.msgs).length;
         if (liveOps <= 0) return;
@@ -215,14 +233,32 @@ export function AdminMonitorModal({
     return m?.subsetor || 'Trainee';
   };
 
+  const getPersonTrainee = (personName: string) =>
+    canonicalMapMergeAll(traineeByPerson, personName, canonicalPersonKey, (acc, cur) =>
+      mergeTraineeProgress(acc, cur)
+    ) || EMPTY_TRAINEE_PROGRESS();
+
+  const getPersonTrilha = (personName: string) =>
+    canonicalMapMergeAll(trilhaData, personName, canonicalPersonKey, (acc, cur) =>
+      mergeTrilhaStore(acc, cur, ALL_TRILHA_ITEM_IDS)
+    );
+
+  const getPersonRec = (personName: string) =>
+    canonicalMapMergeAll(reciclagemByPerson, personName, canonicalPersonKey, (acc, cur) =>
+      mergeReciclagemProgress(acc, cur)
+    ) || EMPTY_RECICLAGEM_PROGRESS(personName);
+
+  const getPersonSimEvals = (personName: string) =>
+    canonicalMapMergeAll(simEvaluationsByPerson, personName, canonicalPersonKey, (acc, cur) =>
+      mergeSimEvaluations(acc || [], cur)
+    ) || [];
+
   const getTraineeLockStatus = (personName: string) => {
     const key = canonicalPersonKey(personName);
     const manual = opsAccessOverrides[key];
-    const p = traineeByPerson[personName] || EMPTY_TRAINEE_PROGRESS();
-    const s = computeTraineeSummary(p, trilhaData[personName]);
-    const rec = computeReciclagemStatus(
-      reciclagemByPerson[personName] || EMPTY_RECICLAGEM_PROGRESS(personName)
-    );
+    const p = getPersonTrainee(personName);
+    const s = computeTraineeSummary(p, getPersonTrilha(personName));
+    const rec = computeReciclagemStatus(getPersonRec(personName));
     if (manual === 'locked') return { unlocked: false, reason: 'Bloqueio manual ADM' };
     if (manual === 'unlocked') return { unlocked: true, reason: 'Liberado pela ADM' };
     if (s.trilhaPct >= 100) return { unlocked: true, reason: 'Trilha concluída' };
@@ -261,26 +297,30 @@ export function AdminMonitorModal({
     : collaborators[0] || activeCollaborator;
   const isSelectedAdmin = adminTesterNames.includes(selectedName);
 
-  const selectedProgress = traineeByPerson[selectedName] || EMPTY_TRAINEE_PROGRESS();
-  const selectedTrilha = trilhaData[selectedName];
+  const selectedProgress = getPersonTrainee(selectedName);
+  const selectedTrilha = getPersonTrilha(selectedName);
   const selectedSummary = computeTraineeSummary(selectedProgress, selectedTrilha);
-  const selectedRecRaw =
-    reciclagemByPerson[selectedName] || EMPTY_RECICLAGEM_PROGRESS(selectedName);
+  const selectedRecRaw = getPersonRec(selectedName);
   const selectedRec = computeReciclagemStatus(selectedRecRaw);
-  const selectedCrono = cronoRecords[selectedName];
+  const selectedCrono = canonicalMapMergeAll(
+    cronoRecords,
+    selectedName,
+    canonicalPersonKey,
+    (acc, cur) => mergeCronoRecords(acc, cur) || cur
+  );
   const selectedLock = getTraineeLockStatus(selectedName);
   const selectedRecUnlocked = isReciclagemUnlockedFor(selectedName);
   const selectedSub = getSubsector(selectedName);
-  const selectedSimEvals = filterValidEvaluations(simEvaluationsByPerson[selectedName] || []);
+  const selectedSimEvals = getPersonSimEvals(selectedName);
   const selectedSimStats = computeSimPerformanceStats(selectedSimEvals);
 
   const cronoEntries = selectedCrono ? Object.entries(selectedCrono.subs || {}) : [];
   const dominaCount = cronoEntries.filter(([, v]) => v.nivel === 'Domina').length;
 
   const getAllGrades = (name: string) => {
-    const p = traineeByPerson[name] || EMPTY_TRAINEE_PROGRESS();
-    const rec = reciclagemByPerson[name];
-    const tr = trilhaData[name];
+    const p = getPersonTrainee(name);
+    const rec = getPersonRec(name);
+    const tr = getPersonTrilha(name);
     const vals: number[] = [];
     (['d1', 'd2', 'd3', 'final'] as TraineeStageKey[]).forEach((k) => {
       const s = p.best[k];
@@ -290,7 +330,7 @@ export function AdminMonitorModal({
     Object.values(tr?.quiz || {}).forEach((q) => {
       if (typeof q === 'number') vals.push(q);
     });
-    const simList = filterValidEvaluations(simEvaluationsByPerson[name] || []);
+    const simList = getPersonSimEvals(name);
     simList.slice(-5).forEach((ev) => vals.push(ev.score));
     const avg = vals.length
       ? Math.round(vals.reduce((acc, n) => acc + n, 0) / vals.length)
@@ -481,18 +521,15 @@ export function AdminMonitorModal({
 
             <div className="flex-1 overflow-y-auto p-2 space-y-1">
               {filteredList.map((name) => {
-                const p = traineeByPerson[name] || EMPTY_TRAINEE_PROGRESS();
-                const s = computeTraineeSummary(p, trilhaData[name]);
-                const recRaw =
-                  reciclagemByPerson[name] || EMPTY_RECICLAGEM_PROGRESS(name);
+                const p = getPersonTrainee(name);
+                const s = computeTraineeSummary(p, getPersonTrilha(name));
+                const recRaw = getPersonRec(name);
                 const sub = getSubsector(name);
                 const isSel = name === selectedName;
                 const lockInfo = getTraineeLockStatus(name);
                 const recUnlocked = isReciclagemUnlockedFor(name);
                 const { avg } = getAllGrades(name);
-                const simStats = computeSimPerformanceStats(
-                  filterValidEvaluations(simEvaluationsByPerson[name] || [])
-                );
+                const simStats = computeSimPerformanceStats(getPersonSimEvals(name));
 
                 return (
                   <button
@@ -570,9 +607,7 @@ export function AdminMonitorModal({
                   </span>
                   {filteredAdmins.map((admName) => {
                     const isSel = admName === selectedName;
-                    const simStats = computeSimPerformanceStats(
-                      filterValidEvaluations(simEvaluationsByPerson[admName] || [])
-                    );
+                    const simStats = computeSimPerformanceStats(getPersonSimEvals(admName));
                     return (
                       <button
                         key={`adm_pick_${admName}`}
@@ -1219,7 +1254,9 @@ export function AdminMonitorModal({
                 </div>
                 <p className="text-[11px] text-[var(--muted)]">
                   {selectedSummary.trilhaPct >= 100
-                    ? 'Trilha concluída 100% — Treinamento Trainee liberado automaticamente.'
+                    ? selectedTrilha?.completedAt
+                      ? `Trilha concluída e salva em ${new Date(selectedTrilha.completedAt).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' })} — Treinamento Trainee liberado automaticamente.`
+                      : 'Trilha concluída 100% — Treinamento Trainee liberado automaticamente.'
                     : 'Ao completar 100%, o Treinamento Trainee é liberado automaticamente.'}
                 </p>
               </div>

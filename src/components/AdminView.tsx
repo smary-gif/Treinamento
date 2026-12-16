@@ -44,6 +44,7 @@ import {
   formatResponseTime,
 } from '../utils/evaluation';
 import { cloneData } from '../utils/helpers';
+import { canonicalMapMergeAll, mergeSimEvaluations } from '../utils/persistenceMerge';
 import { StatusBadge } from './StatusBadge';
 import { VoiceConfigPanel } from './VoiceConfigPanel';
 
@@ -1782,16 +1783,23 @@ export function AdminView({
 
       {/* TAB 5: DESEMPENHO & NOTAS (EXCLUSIVO ADM) */}
       {tab === 'desempenho' && (() => {
-        const personKeys = Array.from(
-          new Set([
-            ...collaborators,
-            ...adminTesterNames,
-            ...Object.keys(simEvaluationsByPerson),
-          ])
-        ).filter(Boolean);
+        const seenCanon = new Set<string>();
+        const personKeys: string[] = [];
+        [...collaborators, ...adminTesterNames, ...Object.keys(simEvaluationsByPerson)]
+          .filter(Boolean)
+          .forEach((raw) => {
+            const k = canonicalPersonKey(raw);
+            if (!seenCanon.has(k)) {
+              seenCanon.add(k);
+              personKeys.push(raw);
+            }
+          });
 
         const rows = personKeys.map((name) => {
-          const evals = filterValidEvaluations(simEvaluationsByPerson[name] || []);
+          const evals =
+            canonicalMapMergeAll(simEvaluationsByPerson, name, canonicalPersonKey, (acc, cur) =>
+              mergeSimEvaluations(acc || [], cur)
+            ) || [];
           const stats = computeSimPerformanceStats(evals);
           const isAdmTester = adminTesterNames.includes(name);
           const cKey = canonicalPersonKey(name);

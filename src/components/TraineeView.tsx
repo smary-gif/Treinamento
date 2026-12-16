@@ -24,6 +24,7 @@ import {
   EMPTY_TRAINEE_PROGRESS,
   TRAINEE_DAYS,
   TRAINEE_INTEGRATED_POOL,
+  TRILHA_STAGES,
   TRN_DAY_TIME_SECONDS,
   TRN_FINAL_TIME_SECONDS,
   TRN_MAXT,
@@ -39,9 +40,17 @@ import type {
   TraineeStageKey,
 } from '../types';
 import { pad, shuffleArray } from '../utils/helpers';
+import {
+  canonicalMapMergeAll,
+  mergeReciclagemProgress,
+  mergeTraineeProgress,
+  mergeTrilhaStore,
+} from '../utils/persistenceMerge';
 import { ClickCannabisLogo } from './ClickCannabisLogo';
 import type { TrilhaStore } from './IntegrationTrackView';
 import { StatusBadge } from './StatusBadge';
+
+const ALL_TRILHA_ITEM_IDS = TRILHA_STAGES.flatMap((s) => s.items.map(([id]) => id));
 
 interface TraineeViewProps {
   cfg: PortalConfig;
@@ -145,13 +154,25 @@ export function TraineeView({
   onGoView,
   onToast,
 }: TraineeViewProps) {
+  const getPersonProgress = (personName: string) =>
+    canonicalMapMergeAll(allProgressByPerson, personName, canonicalPersonKey, (acc, cur) =>
+      mergeTraineeProgress(acc, cur)
+    ) || EMPTY_TRAINEE_PROGRESS();
+
+  const getPersonTrilha = (personName: string) =>
+    canonicalMapMergeAll(trilhaData, personName, canonicalPersonKey, (acc, cur) =>
+      mergeTrilhaStore(acc, cur, ALL_TRILHA_ITEM_IDS)
+    );
+
   const getOpsAccessStatus = (personName: string): { unlocked: boolean; reason: string } => {
     const key = canonicalPersonKey(personName);
     const manual = opsAccessOverrides[key];
-    const p = allProgressByPerson[personName] || EMPTY_TRAINEE_PROGRESS();
-    const s = computeTraineeSummary(p, trilhaData[personName]);
+    const p = getPersonProgress(personName);
+    const s = computeTraineeSummary(p, getPersonTrilha(personName));
     const rec = computeReciclagemStatus(
-      reciclagemByPerson[personName] || EMPTY_RECICLAGEM_PROGRESS(personName)
+      canonicalMapMergeAll(reciclagemByPerson, personName, canonicalPersonKey, (acc, cur) =>
+        mergeReciclagemProgress(acc, cur)
+      ) || EMPTY_RECICLAGEM_PROGRESS(personName)
     );
     const trilhaOk = s.trilhaPct >= 100;
     const recOk = rec.examPassed || rec.status === 'Aprovada';
@@ -817,8 +838,8 @@ export function TraineeView({
             </thead>
             <tbody className="divide-y divide-[var(--line)]">
               {collaborators.map((name) => {
-                const p = allProgressByPerson[name] || EMPTY_TRAINEE_PROGRESS();
-                const s = computeTraineeSummary(p, trilhaData[name]);
+                const p = getPersonProgress(name);
+                const s = computeTraineeSummary(p, getPersonTrilha(name));
                 const pracCount = TRAINEE_DAYS.flatMap((d) => d.prat).filter(
                   (t) => p.prac[t.id]
                 ).length;

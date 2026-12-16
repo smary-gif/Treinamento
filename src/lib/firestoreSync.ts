@@ -16,6 +16,7 @@ import {
   canonicalPersonKey,
   EQUIPE,
   isAdminCollaboratorName,
+  TRILHA_STAGES,
 } from '../data/defaults';
 import type {
   AiVoiceProfile,
@@ -33,7 +34,21 @@ import type {
 } from '../types';
 import { filterValidEvaluations, isPhantomSeededEvaluation } from '../utils/evaluation';
 import { norm } from '../utils/helpers';
+import {
+  getCaseLastActivityTs,
+  mergeCronoRecords,
+  mergeMentorshipChats,
+  mergeMentorshipComments,
+  mergePatientCaseLists,
+  mergeReciclagemProgress,
+  mergeSimEvaluations,
+  mergeTraineeProgress,
+  mergeTrilhaStore,
+} from '../utils/persistenceMerge';
 import { auth, db, handleFirestoreError, OperationType } from './firebase';
+
+const ALL_TRILHA_ITEM_IDS = TRILHA_STAGES.flatMap((s) => s.items.map(([id]) => id));
+const MAX_FIRESTORE_CASES_JSON_BYTES = 520_000;
 
 export interface FirestorePortalSettingsDoc {
   settingId: string;
@@ -113,24 +128,57 @@ function stripUndefinedDeep<T>(value: T): T {
   return value;
 }
 
-function sanitizePatientCasesForFirestore(cases: PatientCase[]): PatientCase[] {
-  return cases.slice(-40).map((c) => {
-    const cleanNotas = Array.isArray(c.notas)
-      ? c.notas.slice(-30).map((n) => ({
-          ...n,
-          audio:
-            typeof n.audio === 'string' && n.audio.startsWith('data:') && n.audio.length > 20_000
-              ? null
-              : n.audio ?? null,
-        }))
-      : [];
-    const cleanMsgs = Array.isArray(c.msgs) ? c.msgs.slice(-100) : [];
-    return stripUndefinedDeep({
-      ...c,
-      msgs: cleanMsgs,
-      notas: cleanNotas,
-    });
+function compactSingleCaseForFirestore(c: PatientCase, maxMsgs = 80): PatientCase {
+  const cleanNotas = Array.isArray(c.notas)
+    ? c.notas.slice(-25).map((n) => ({
+        ...n,
+        audio:
+          typeof n.audio === 'string' && n.audio.startsWith('data:') && n.audio.length > 1_500
+            ? null
+            : n.audio ?? null,
+      }))
+    : [];
+  const cleanMsgs = Array.isArray(c.msgs) ? c.msgs.slice(-maxMsgs) : [];
+  const compactSc = c.sc
+    ? {
+        ...(c.sc.id ? { id: c.sc.id } : {}),
+        ...(c.sc.tipo ? { tipo: c.sc.tipo } : {}),
+        ...(c.sc.origem ? { origem: c.sc.origem } : {}),
+        ...(c.sc.nivel ? { nivel: c.sc.nivel } : {}),
+        ...(c.sc.critico ? { critico: c.sc.critico } : {}),
+        desc: typeof c.sc.desc === 'string' ? c.sc.desc.slice(0, 320) : '',
+        ...(c.sc.crm ? { crm: c.sc.crm } : {}),
+      }
+    : { desc: '' };
+
+  const { scriptIdx: _omitScriptIdx, ...rest } = c;
+  return stripUndefinedDeep({
+    ...rest,
+    typing: false,
+    sc: compactSc,
+    hist: { consultas: [], entregas: [] },
+    medMsgs: [],
+    msgs: cleanMsgs,
+    notas: cleanNotas,
   });
+}
+
+function sanitizePatientCasesForFirestore(cases: PatientCase[]): PatientCase[] {
+  const sorted = [...cases]
+    .filter((c) => Boolean(c?.id))
+    .sort((a, b) => getCaseLastActivityTs(a) - getCaseLastActivityTs(b))
+    .slice(-45);
+
+  let compacted = sorted.map((c) => compactSingleCaseForFirestore(c, 80));
+  if (JSON.stringify(compacted).length <= MAX_FIRESTORE_CASES_JSON_BYTES) {
+    return compacted;
+  }
+
+  compacted = sorted.slice(-30).map((c) => compactSingleCaseForFirestore(c, 45));
+  while (compacted.length > 5 && JSON.stringify(compacted).length > MAX_FIRESTORE_CASES_JSON_BYTES) {
+    compacted = compacted.slice(1);
+  }
+  return compacted;
 }
 
 function sanitizePortalSettingsPatch(
@@ -294,6 +342,82 @@ export async function savePortalSettingsToFirestore(
   }
 }
 
+function isFirestorePermissionError(err: unknown): boolean {
+  const code = String((err as { code?: string })?.code || '').toLowerCase();
+  const msg = String((err as { message?: string })?.message || '').toLowerCase();
+  return (
+    code === 'permission-denied' ||
+    msg.includes('missing or insufficient permissions') ||
+    msg.includes('permission_denied')
+  );
+}
+
+function isFirestoreSizeError(err: unknown): boolean {
+  const code = String((err as { code?: string })?.code || '').toLowerCase();
+  const msg = String((err as { message?: string })?.message || '').toLowerCase();
+  return (
+    code === 'invalid-argument' ||
+    code === 'resource-exhausted' ||
+    msg.includes('maximum allowed size') ||
+    msg.includes('exceeds the maximum') ||
+    msg.includes('document size')
+  );
+}
+
+async function writeCollaboratorDocInternal(
+  targetPersonId: string,
+  cleanName: string,
+  patch: Partial<FirestoreCollaboratorRecordDoc>,
+  isAdminUser: boolean
+): Promise<void> {
+  const user = auth.currentUser;
+  if (!user || !user.emailVerified || !user.email) return;
+
+  const ref = doc(db, 'collaboratorRecords', targetPersonId);
+  const snap = await getDoc(ref);
+
+  if (!snap.exists()) {
+    const cleanFields = sanitizeCollaboratorPatch(patch, isAdminUser, true);
+    const userEmail = user.email.trim().toLowerCase();
+    const resolvedEmail = isAdminUser
+      ? resolvePersonEmail(cleanName) || (isAdminCollaboratorName(cleanName) ? userEmail : '')
+      : userEmail;
+    const ownerUid = isAdminUser
+      ? resolvedEmail === userEmail
+        ? user.uid
+        : ''
+      : user.uid;
+
+    await setDoc(ref, {
+      personId: targetPersonId,
+      personName: cleanName,
+      ownerUid,
+      ownerEmail: resolvedEmail.slice(0, 160),
+      createdByUid: user.uid,
+      ...cleanFields,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return;
+  }
+
+  const existing = snap.data() as Partial<FirestoreCollaboratorRecordDoc>;
+  const cleanFields = sanitizeCollaboratorPatch(patch, isAdminUser, false);
+  const shouldClaim =
+    !isAdminUser &&
+    !existing.ownerUid &&
+    existing.ownerEmail &&
+    existing.ownerEmail.toLowerCase() === user.email.toLowerCase();
+
+  if (Object.keys(cleanFields).length === 0 && !shouldClaim) return;
+
+  await updateDoc(ref, {
+    ...cleanFields,
+    ...(shouldClaim ? { ownerUid: user.uid } : {}),
+    updatedAt: serverTimestamp(),
+  });
+}
+
 export async function saveCollaboratorRecordToFirestore(
   personName: string,
   patch: Partial<FirestoreCollaboratorRecordDoc>,
@@ -317,51 +441,51 @@ export async function saveCollaboratorRecordToFirestore(
 
   const personId = toSafePersonDocId(cleanName);
   const path = `collaboratorRecords/${personId}`;
-  const ref = doc(db, 'collaboratorRecords', personId);
+
+  const tryWriteWithSizeGuard = async (targetDocId: string) => {
+    try {
+      await writeCollaboratorDocInternal(targetDocId, cleanName, patch, isAdminUser);
+    } catch (err) {
+      if (isFirestoreSizeError(err) && patch.simRespondedCases !== undefined) {
+        const reducedCases = patch.simRespondedCases
+          .slice(-15)
+          .map((c) => compactSingleCaseForFirestore(c, 30));
+        try {
+          await writeCollaboratorDocInternal(
+            targetDocId,
+            cleanName,
+            { ...patch, simRespondedCases: reducedCases },
+            isAdminUser
+          );
+          return;
+        } catch (retryErr) {
+          if (isFirestoreSizeError(retryErr)) {
+            const { simRespondedCases: _omitCases, ...corePatch } = patch;
+            if (Object.keys(corePatch).length > 0) {
+              await writeCollaboratorDocInternal(targetDocId, cleanName, corePatch, isAdminUser);
+              return;
+            }
+          }
+          throw retryErr;
+        }
+      }
+      throw err;
+    }
+  };
 
   try {
-    const snap = await getDoc(ref);
-    if (!snap.exists()) {
-      const cleanFields = sanitizeCollaboratorPatch(patch, isAdminUser, true);
-      const userEmail = user.email.trim().toLowerCase();
-      const resolvedEmail = isAdminUser
-        ? resolvePersonEmail(cleanName) || (isAdminCollaboratorName(cleanName) ? userEmail : '')
-        : userEmail;
-      const ownerUid = isAdminUser
-        ? resolvedEmail === userEmail
-          ? user.uid
-          : ''
-        : user.uid;
-
-      await setDoc(ref, {
-        personId,
-        personName: cleanName,
-        ownerUid,
-        ownerEmail: resolvedEmail.slice(0, 160),
-        createdByUid: user.uid,
-        ...cleanFields,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      return;
-    }
-
-    const existing = snap.data() as Partial<FirestoreCollaboratorRecordDoc>;
-    const cleanFields = sanitizeCollaboratorPatch(patch, isAdminUser, false);
-    const shouldClaim =
-      !isAdminUser &&
-      !existing.ownerUid &&
-      existing.ownerEmail &&
-      existing.ownerEmail.toLowerCase() === user.email.toLowerCase();
-
-    if (Object.keys(cleanFields).length === 0 && !shouldClaim) return;
-
-    await updateDoc(ref, {
-      ...cleanFields,
-      ...(shouldClaim ? { ownerUid: user.uid } : {}),
-      updatedAt: serverTimestamp(),
-    });
+    await tryWriteWithSizeGuard(personId);
   } catch (error) {
+    if (!isAdminUser && isFirestorePermissionError(error)) {
+      const uidSuffix = user.uid.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 16) || 'u';
+      const personalDocId = `${personId.slice(0, 100)}__${uidSuffix}`.slice(0, 120);
+      try {
+        await tryWriteWithSizeGuard(personalDocId);
+        return;
+      } catch (fallbackErr) {
+        handleFirestoreError(fallbackErr, OperationType.WRITE, `collaboratorRecords/${personalDocId}`);
+      }
+    }
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
@@ -552,6 +676,7 @@ function hasMeaningfulReciclagem(r?: ReciclagemPersonProgress): boolean {
 function hasMeaningfulTrilha(tr?: TrilhaStore): boolean {
   if (!tr) return false;
   return (
+    Boolean(tr.completedAt) ||
     Object.values(tr.items || {}).some(Boolean) ||
     Object.keys(tr.quiz || {}).length > 0 ||
     Object.keys(tr.valid || {}).length > 0
@@ -639,19 +764,49 @@ export async function migrateMissingLocalDataToFirestore(params: {
     const docId = toSafePersonDocId(name);
     const entry = byDocId.get(docId) || { displayName: name, keys: [] };
     entry.keys.push(name);
-    // Prefer canonical full name or non-admin display name if multiple keys map to same docId
     if (name.length > entry.displayName.length) {
       entry.displayName = name;
     }
     byDocId.set(docId, entry);
   });
 
-  const pickVal = <T>(map: Record<string, T> | undefined, keys: string[]): T | undefined => {
-    if (!map) return undefined;
-    for (const k of keys) {
-      if (map[k] !== undefined) return map[k];
+  const existingByCanon = new Map<string, FirestoreCollaboratorRecordDoc>();
+  records.forEach((rec) => {
+    const docKey = canonicalPersonKey(rec.personName || rec.personId) || rec.personId;
+    const prev = existingByCanon.get(docKey);
+    if (!prev) {
+      existingByCanon.set(docKey, rec);
+      return;
     }
-    return undefined;
+    existingByCanon.set(docKey, {
+      ...prev,
+      ...rec,
+      traineeProgress: mergeTraineeProgress(prev.traineeProgress, rec.traineeProgress),
+      reciclagemProgress: mergeReciclagemProgress(prev.reciclagemProgress, rec.reciclagemProgress),
+      trilha: mergeTrilhaStore(prev.trilha, rec.trilha, ALL_TRILHA_ITEM_IDS),
+      crono: mergeCronoRecords(prev.crono, rec.crono),
+      mentorshipComments: mergeMentorshipComments(prev.mentorshipComments, rec.mentorshipComments),
+      mentorshipChats: mergeMentorshipChats(prev.mentorshipChats, rec.mentorshipChats),
+      simEvaluations: mergeSimEvaluations(prev.simEvaluations, rec.simEvaluations),
+      simRespondedCases: mergePatientCaseLists(prev.simRespondedCases, rec.simRespondedCases),
+    });
+  });
+
+  const pickAllVals = <T>(map: Record<string, T> | undefined, keys: string[]): T[] => {
+    if (!map) return [];
+    const vals: T[] = [];
+    const seenKeys = new Set<string>();
+    const canonSet = new Set(keys.map((k) => canonicalPersonKey(k)).filter(Boolean));
+    Object.entries(map).forEach(([k, v]) => {
+      if (v === undefined) return;
+      if (keys.includes(k) || canonSet.has(canonicalPersonKey(k))) {
+        if (!seenKeys.has(k)) {
+          seenKeys.add(k);
+          vals.push(v);
+        }
+      }
+    });
+    return vals;
   };
 
   for (const [docId, group] of byDocId.entries()) {
@@ -662,65 +817,139 @@ export async function migrateMissingLocalDataToFirestore(params: {
       continue;
     }
 
-    const remote = existingByDocId.get(docId);
+    const canonKey = canonicalPersonKey(group.displayName) || docId;
+    const remote = existingByDocId.get(docId) || existingByCanon.get(canonKey);
     const patch: Partial<FirestoreCollaboratorRecordDoc> = {};
 
-    const localTrainee = pickVal(localSnapshot.traineeByPerson, group.keys);
-    if (hasMeaningfulTrainee(localTrainee) && (!remote || !hasMeaningfulTrainee(remote.traineeProgress))) {
-      patch.traineeProgress = localTrainee;
+    const localTrainees = pickAllVals(localSnapshot.traineeByPerson, group.keys);
+    const localTrainee = localTrainees.reduce<TraineeProgressStore | undefined>(
+      (acc, cur) => (acc ? mergeTraineeProgress(acc, cur) : cur),
+      undefined
+    );
+    if (hasMeaningfulTrainee(localTrainee) && localTrainee) {
+      if (!remote || !hasMeaningfulTrainee(remote.traineeProgress)) {
+        patch.traineeProgress = localTrainee;
+      } else {
+        const mergedTrainee = mergeTraineeProgress(remote.traineeProgress, localTrainee);
+        if (JSON.stringify(mergedTrainee) !== JSON.stringify(remote.traineeProgress)) {
+          patch.traineeProgress = mergedTrainee;
+        }
+      }
     }
 
-    const localRec = pickVal(localSnapshot.reciclagemByPerson, group.keys);
-    if (hasMeaningfulReciclagem(localRec) && (!remote || !hasMeaningfulReciclagem(remote.reciclagemProgress))) {
-      patch.reciclagemProgress = localRec;
+    const localRecs = pickAllVals(localSnapshot.reciclagemByPerson, group.keys);
+    const localRec = localRecs.reduce<ReciclagemPersonProgress | undefined>(
+      (acc, cur) => (acc ? mergeReciclagemProgress(acc, cur) : cur),
+      undefined
+    );
+    if (hasMeaningfulReciclagem(localRec) && localRec) {
+      if (!remote || !hasMeaningfulReciclagem(remote.reciclagemProgress)) {
+        patch.reciclagemProgress = localRec;
+      } else {
+        const mergedRec = mergeReciclagemProgress(remote.reciclagemProgress, localRec);
+        if (JSON.stringify(mergedRec) !== JSON.stringify(remote.reciclagemProgress)) {
+          patch.reciclagemProgress = mergedRec;
+        }
+      }
     }
 
-    const localTrilha = pickVal(localSnapshot.trilhaData, group.keys);
-    if (hasMeaningfulTrilha(localTrilha) && (!remote || !hasMeaningfulTrilha(remote.trilha))) {
-      patch.trilha = localTrilha;
+    const localTrilhas = pickAllVals(localSnapshot.trilhaData, group.keys);
+    const localTrilha = localTrilhas.reduce<TrilhaStore | undefined>(
+      (acc, cur) => (acc ? mergeTrilhaStore(acc, cur, ALL_TRILHA_ITEM_IDS) : cur),
+      undefined
+    );
+    if (hasMeaningfulTrilha(localTrilha) && localTrilha) {
+      if (!remote || !hasMeaningfulTrilha(remote.trilha)) {
+        patch.trilha = localTrilha;
+      } else {
+        const mergedTrilha = mergeTrilhaStore(remote.trilha, localTrilha, ALL_TRILHA_ITEM_IDS);
+        if (JSON.stringify(mergedTrilha) !== JSON.stringify(remote.trilha)) {
+          patch.trilha = mergedTrilha;
+        }
+      }
     }
 
-    const localCrono = pickVal(localSnapshot.cronoRecords, group.keys);
-    if (hasMeaningfulCrono(localCrono) && (!remote || !hasMeaningfulCrono(remote.crono))) {
-      patch.crono = localCrono;
+    const localCronos = pickAllVals(localSnapshot.cronoRecords, group.keys);
+    const localCrono = localCronos.reduce<CronoRecord | null | undefined>(
+      (acc, cur) => (acc ? mergeCronoRecords(acc, cur) : cur),
+      undefined
+    );
+    if (hasMeaningfulCrono(localCrono) && localCrono) {
+      if (!remote || !hasMeaningfulCrono(remote.crono)) {
+        patch.crono = localCrono;
+      } else {
+        const mergedCrono = mergeCronoRecords(remote.crono, localCrono);
+        if (mergedCrono && JSON.stringify(mergedCrono) !== JSON.stringify(remote.crono)) {
+          patch.crono = mergedCrono;
+        }
+      }
     }
 
-    const localComments = pickVal(localSnapshot.mentorshipComments, group.keys);
-    if (localComments && localComments.length > 0 && (!remote || remote.mentorshipComments === undefined)) {
-      patch.mentorshipComments = localComments;
+    const localComments = pickAllVals(localSnapshot.mentorshipComments, group.keys).flat();
+    if (localComments.length > 0) {
+      const mergedComments = mergeMentorshipComments(remote?.mentorshipComments || [], localComments);
+      if (mergedComments.length > (remote?.mentorshipComments?.length || 0)) {
+        patch.mentorshipComments = mergedComments;
+      }
     }
 
-    const localChats = pickVal(localSnapshot.mentorshipChats, group.keys);
-    if (localChats && localChats.length > 0 && (!remote || remote.mentorshipChats === undefined)) {
-      patch.mentorshipChats = localChats;
+    const localChats = pickAllVals(localSnapshot.mentorshipChats, group.keys).flat();
+    if (localChats.length > 0) {
+      const mergedChats = mergeMentorshipChats(remote?.mentorshipChats || [], localChats);
+      if (mergedChats.length > (remote?.mentorshipChats?.length || 0)) {
+        patch.mentorshipChats = mergedChats;
+      }
     }
 
-    const rawLocalEvals = pickVal(localSnapshot.simEvaluationsByPerson, group.keys);
-    const localEvals = rawLocalEvals ? filterValidEvaluations(rawLocalEvals) : undefined;
+    const rawLocalEvals = pickAllVals(localSnapshot.simEvaluationsByPerson, group.keys).flat();
+    const localEvals = filterValidEvaluations(rawLocalEvals);
     const remoteHasPhantoms = Boolean(
       remote?.simEvaluations?.some((ev) => isPhantomSeededEvaluation(ev))
     );
-    if (remoteHasPhantoms && remote?.simEvaluations) {
-      patch.simEvaluations = filterValidEvaluations(remote.simEvaluations);
-    } else if (
-      localEvals &&
-      localEvals.length > 0 &&
-      (!remote || remote.simEvaluations === undefined)
-    ) {
-      patch.simEvaluations = localEvals;
+    if (remoteHasPhantoms || localEvals.length > 0) {
+      const mergedEvals = mergeSimEvaluations(remote?.simEvaluations || [], localEvals);
+      const cleanRemote = filterValidEvaluations(remote?.simEvaluations || []);
+      if (
+        remoteHasPhantoms ||
+        !remote?.simEvaluations ||
+        mergedEvals.length > cleanRemote.length
+      ) {
+        patch.simEvaluations = mergedEvals;
+      }
     }
 
-    const localCases = pickVal(localSnapshot.simRespondedCasesByPerson, group.keys);
-    if (localCases && localCases.length > 0 && (!remote || remote.simRespondedCases === undefined)) {
-      patch.simRespondedCases = localCases;
+    const localCases = pickAllVals(localSnapshot.simRespondedCasesByPerson, group.keys).flat();
+    if (localCases.length > 0) {
+      const resetTs = Math.max(
+        0,
+        ...(pickAllVals(localSnapshot.simResetAtByPerson, group.keys) || []),
+        localTrainee?.simResetAt || 0,
+        remote?.traineeProgress?.simResetAt || 0
+      );
+      const mergedCases = mergePatientCaseLists(remote?.simRespondedCases || [], localCases, resetTs);
+      const remoteCount = (remote?.simRespondedCases || []).length;
+      const remoteMsgsTotal = (remote?.simRespondedCases || []).reduce(
+        (acc, c) => acc + (c.msgs?.length || 0) + (c.notas?.length || 0),
+        0
+      );
+      const mergedMsgsTotal = mergedCases.reduce(
+        (acc, c) => acc + (c.msgs?.length || 0) + (c.notas?.length || 0),
+        0
+      );
+      if (
+        mergedCases.length > remoteCount ||
+        mergedMsgsTotal > remoteMsgsTotal ||
+        remote?.simRespondedCases === undefined
+      ) {
+        patch.simRespondedCases = mergedCases;
+      }
     }
 
     if (isAdminUser) {
-      const localMentor = pickVal(localSnapshot.mentorsByPerson, group.keys);
+      const localMentor = pickAllVals(localSnapshot.mentorsByPerson, group.keys)[0];
       if (localMentor && (!remote || !remote.mentorName)) {
         patch.mentorName = localMentor;
       }
-      const canonKey = canonicalPersonKey(group.displayName);
       const localSub = localSnapshot.teamSubsectors?.[canonKey];
       const memberDefaultSub = EQUIPE.find((m) => canonicalPersonKey(m.nome) === canonKey)?.subsetor;
       if (

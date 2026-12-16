@@ -58,6 +58,7 @@ import {
   OFFICIAL_SUBSETORES_VERSION,
   resolveAdminFromGoogle,
   TRAIN_DEPTS,
+  TRILHA_STAGES,
   generateConsultations,
   generatePatients,
 } from './data/defaults';
@@ -87,28 +88,30 @@ import {
 } from './utils/crmPipeline';
 import { filterValidEvaluations, getCollaboratorOpMessages } from './utils/evaluation';
 import { ATEND_TAB, deptKey, nowTime } from './utils/helpers';
+import {
+  buildPatientSaveSignature,
+  canonicalMapLookup,
+  canonicalMapMergeAll,
+  getCaseLastActivityTs,
+  hasCaseProgress,
+  mergeCronoRecords,
+  mergeMentorshipChats,
+  mergeMentorshipComments,
+  mergePatientCaseLists,
+  mergeReciclagemProgress,
+  mergeSimEvaluations,
+  mergeTraineeProgress,
+  mergeTrilhaStore,
+} from './utils/persistenceMerge';
+
+const ALL_TRILHA_ITEM_IDS = TRILHA_STAGES.flatMap((s) => s.items.map(([id]) => id));
 
 function mergeRespondedCaseLists(
   localList: PatientCase[] = [],
-  remoteList: PatientCase[] = []
+  remoteList: PatientCase[] = [],
+  resetAt = 0
 ): PatientCase[] {
-  const byId = new Map<string, PatientCase>();
-  const pickBetter = (a: PatientCase, b: PatientCase): PatientCase => {
-    const aOps = getCollaboratorOpMessages(a.msgs).length;
-    const bOps = getCollaboratorOpMessages(b.msgs).length;
-    if (bOps !== aOps) return bOps > aOps ? b : a;
-    if (b.msgs.length !== a.msgs.length) return b.msgs.length > a.msgs.length ? b : a;
-    return b;
-  };
-  localList.forEach((c) => {
-    if (c?.id) byId.set(c.id, c);
-  });
-  remoteList.forEach((c) => {
-    if (!c?.id) return;
-    const existing = byId.get(c.id);
-    byId.set(c.id, existing ? pickBetter(existing, c) : c);
-  });
-  return Array.from(byId.values());
+  return mergePatientCaseLists(localList, remoteList, resetAt);
 }
 
 function sanitizeSavedPatient(p: PatientCase): PatientCase {
@@ -126,11 +129,23 @@ function overlaySavedPatients(
   const merged = basePatients.map((p) => {
     const saved = savedById.get(p.id);
     seen.add(p.id);
-    const chosen = saved && getCollaboratorOpMessages(saved.msgs).length > 0 ? saved : p;
-    return sanitizeSavedPatient(chosen);
+    if (saved && hasCaseProgress(saved)) {
+      const hydrated: PatientCase = {
+        ...p,
+        ...saved,
+        sc: saved.sc?.desc && saved.sc.desc.length > 20 ? saved.sc : p.sc,
+        hist:
+          saved.hist?.consultas?.length || saved.hist?.entregas?.length
+            ? saved.hist
+            : p.hist,
+        medMsgs: saved.medMsgs?.length ? saved.medMsgs : p.medMsgs,
+      };
+      return sanitizeSavedPatient(hydrated);
+    }
+    return sanitizeSavedPatient(p);
   });
   const extras = savedForPerson
-    .filter((p) => !seen.has(p.id) && getCollaboratorOpMessages(p.msgs).length > 0)
+    .filter((p) => !seen.has(p.id) && hasCaseProgress(p))
     .map(sanitizeSavedPatient);
   return extras.length ? [...extras, ...merged] : merged;
 }
@@ -273,8 +288,13 @@ export default function App() {
 
   const [activeCollaborator, setActiveCollaborator] = useState<string>(() => {
     const saved = loadStorage<string>('ct_active_collab_v1', '');
-    if (saved && !isAdminCollaboratorName(saved)) return saved;
-    return getCollaboratorList(cfg)[0] || 'Rayssa';
+    const list = getCollaboratorList(cfg);
+    if (saved && !isAdminCollaboratorName(saved)) {
+      const canon = canonicalPersonKey(saved);
+      const matched = list.find((c) => canonicalPersonKey(c) === canon);
+      return matched || saved;
+    }
+    return list[0] || 'Rayssa';
   });
 
   const activeSimTesterName = isAdmin
@@ -294,7 +314,11 @@ export default function App() {
       'ct_sim_chats_by_person_v1',
       {}
     );
-    return overlaySavedPatients(base, savedChats[activeSimTesterName] || []);
+    const savedForTester =
+      canonicalMapMergeAll(savedChats, activeSimTesterName, canonicalPersonKey, (acc, cur) =>
+        mergePatientCaseLists(acc || [], cur)
+      ) || [];
+    return overlaySavedPatients(base, savedForTester);
   });
   const [consultations, setConsultations] = useState<ConsultationRow[]>(() =>
     generateConsultations(patients)
@@ -393,6 +417,12 @@ export default function App() {
     saveStorage('ct_ai_voice_profile_v1', next);
   }, []);
 
+  const [simResetAtByPerson, setSimResetAtByPerson] = useState<Record<string, number>>(() =>
+    loadStorage<Record<string, number>>('ct_sim_reset_at_v1', {})
+  );
+  const simResetAtRef = useRef<Record<string, number>>(simResetAtByPerson);
+  simResetAtRef.current = simResetAtByPerson;
+
   const activeCollaboratorRef = useRef<string>(activeCollaborator);
   activeCollaboratorRef.current = activeCollaborator;
 
@@ -422,109 +452,133 @@ export default function App() {
     customCollaborators,
     simEvaluationsByPerson,
     simRespondedCasesByPerson,
+    simResetAtByPerson,
   };
 
-  const persistSharedContent = useCallback(async (patch: Partial<SharedPortalContent>) => {
-    try {
-      await fetch('/api/shared/content', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(patch),
-      });
-    } catch {
-      // ignore offline local backup save failures cleanly
-    }
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
 
-    if (!isSignedInVerifiedUser()) return;
-
-    const canWriteSettings = hasVerifiedAdminRef.current;
-    if (
-      canWriteSettings &&
-      (patch.cfg !== undefined ||
-        patch.videoOverrides !== undefined ||
-        patch.sceneAudioUrls !== undefined ||
-        patch.sharedVoiceProfile !== undefined ||
-        patch.teamSubsectors !== undefined ||
-        patch.opsAccessOverrides !== undefined ||
-        patch.reciclagemAccessOverrides !== undefined ||
-        patch.recSimAccessOverrides !== undefined ||
-        patch.customCollaborators !== undefined)
-    ) {
-      await savePortalSettingsToFirestore(
-        {
-          ...(patch.cfg !== undefined ? { cfg: patch.cfg } : {}),
-          ...(patch.videoOverrides !== undefined ? { videoOverrides: patch.videoOverrides } : {}),
-          ...(patch.sceneAudioUrls !== undefined ? { sceneAudioUrls: patch.sceneAudioUrls } : {}),
-          ...(patch.sharedVoiceProfile !== undefined
-            ? { sharedVoiceProfile: patch.sharedVoiceProfile }
-            : {}),
-          ...(patch.teamSubsectors !== undefined ? { teamSubsectors: patch.teamSubsectors } : {}),
-          ...(patch.opsAccessOverrides !== undefined
-            ? { opsAccessOverrides: patch.opsAccessOverrides }
-            : {}),
-          ...(patch.reciclagemAccessOverrides !== undefined
-            ? { reciclagemAccessOverrides: patch.reciclagemAccessOverrides }
-            : {}),
-          ...(patch.recSimAccessOverrides !== undefined
-            ? { recSimAccessOverrides: patch.recSimAccessOverrides }
-            : {}),
-          ...(patch.customCollaborators !== undefined
-            ? { customCollaborators: patch.customCollaborators }
-            : {}),
-        },
-        true
-      );
-    }
-
-    const perPersonPatches = new Map<string, Partial<FirestoreCollaboratorRecordDoc>>();
-    const ensureEntry = (person: string) => {
-      const k = person.trim();
-      let cur = perPersonPatches.get(k);
-      if (!cur) {
-        cur = {};
-        perPersonPatches.set(k, cur);
-      }
-      return cur;
-    };
-
-    Object.entries(patch.traineeByPerson || {}).forEach(([person, val]) => {
-      ensureEntry(person).traineeProgress = val;
-    });
-    Object.entries(patch.reciclagemByPerson || {}).forEach(([person, val]) => {
-      ensureEntry(person).reciclagemProgress = val;
-    });
-    Object.entries(patch.trilhaData || {}).forEach(([person, val]) => {
-      ensureEntry(person).trilha = val;
-    });
-    Object.entries(patch.cronoRecords || {}).forEach(([person, val]) => {
-      ensureEntry(person).crono = val;
-    });
-    Object.entries(patch.mentorsByPerson || {}).forEach(([person, val]) => {
-      if (canWriteSettings) ensureEntry(person).mentorName = val;
-    });
-    Object.entries(patch.mentorshipComments || {}).forEach(([person, val]) => {
-      ensureEntry(person).mentorshipComments = val;
-    });
-    Object.entries(patch.mentorshipChats || {}).forEach(([person, val]) => {
-      ensureEntry(person).mentorshipChats = val;
-    });
-    Object.entries(patch.simEvaluationsByPerson || {}).forEach(([person, val]) => {
-      ensureEntry(person).simEvaluations = val;
-    });
-    Object.entries(patch.simRespondedCasesByPerson || {}).forEach(([person, val]) => {
-      ensureEntry(person).simRespondedCases = val;
-    });
-
-    for (const [person, personPatch] of perPersonPatches.entries()) {
-      if (Object.keys(personPatch).length === 0) continue;
-      await saveCollaboratorRecordToFirestore(
-        person,
-        personPatch,
-        canWriteSettings,
-        activeCollaboratorRef.current
-      );
-    }
+  const showToast = useCallback((msg: string) => {
+    setToastMsg(msg);
+    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 3400);
   }, []);
+
+  const persistSharedContent = useCallback(
+    async (
+      patch: Partial<SharedPortalContent>,
+      options?: { keepalive?: boolean; showErrorToast?: boolean }
+    ) => {
+      try {
+        await fetch('/api/shared/content', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(patch),
+          ...(options?.keepalive ? { keepalive: true } : {}),
+        });
+      } catch {
+        // ignore offline local backup save failures cleanly
+      }
+
+      if (!isSignedInVerifiedUser()) return;
+
+      const canWriteSettings = hasVerifiedAdminRef.current;
+      try {
+        if (
+          canWriteSettings &&
+          (patch.cfg !== undefined ||
+            patch.videoOverrides !== undefined ||
+            patch.sceneAudioUrls !== undefined ||
+            patch.sharedVoiceProfile !== undefined ||
+            patch.teamSubsectors !== undefined ||
+            patch.opsAccessOverrides !== undefined ||
+            patch.reciclagemAccessOverrides !== undefined ||
+            patch.recSimAccessOverrides !== undefined ||
+            patch.customCollaborators !== undefined)
+        ) {
+          await savePortalSettingsToFirestore(
+            {
+              ...(patch.cfg !== undefined ? { cfg: patch.cfg } : {}),
+              ...(patch.videoOverrides !== undefined ? { videoOverrides: patch.videoOverrides } : {}),
+              ...(patch.sceneAudioUrls !== undefined ? { sceneAudioUrls: patch.sceneAudioUrls } : {}),
+              ...(patch.sharedVoiceProfile !== undefined
+                ? { sharedVoiceProfile: patch.sharedVoiceProfile }
+                : {}),
+              ...(patch.teamSubsectors !== undefined ? { teamSubsectors: patch.teamSubsectors } : {}),
+              ...(patch.opsAccessOverrides !== undefined
+                ? { opsAccessOverrides: patch.opsAccessOverrides }
+                : {}),
+              ...(patch.reciclagemAccessOverrides !== undefined
+                ? { reciclagemAccessOverrides: patch.reciclagemAccessOverrides }
+                : {}),
+              ...(patch.recSimAccessOverrides !== undefined
+                ? { recSimAccessOverrides: patch.recSimAccessOverrides }
+                : {}),
+              ...(patch.customCollaborators !== undefined
+                ? { customCollaborators: patch.customCollaborators }
+                : {}),
+            },
+            true
+          );
+        }
+
+        const perPersonPatches = new Map<string, Partial<FirestoreCollaboratorRecordDoc>>();
+        const ensureEntry = (person: string) => {
+          const k = person.trim();
+          let cur = perPersonPatches.get(k);
+          if (!cur) {
+            cur = {};
+            perPersonPatches.set(k, cur);
+          }
+          return cur;
+        };
+
+        Object.entries(patch.traineeByPerson || {}).forEach(([person, val]) => {
+          ensureEntry(person).traineeProgress = val;
+        });
+        Object.entries(patch.reciclagemByPerson || {}).forEach(([person, val]) => {
+          ensureEntry(person).reciclagemProgress = val;
+        });
+        Object.entries(patch.trilhaData || {}).forEach(([person, val]) => {
+          ensureEntry(person).trilha = val;
+        });
+        Object.entries(patch.cronoRecords || {}).forEach(([person, val]) => {
+          ensureEntry(person).crono = val;
+        });
+        Object.entries(patch.mentorsByPerson || {}).forEach(([person, val]) => {
+          if (canWriteSettings) ensureEntry(person).mentorName = val;
+        });
+        Object.entries(patch.mentorshipComments || {}).forEach(([person, val]) => {
+          ensureEntry(person).mentorshipComments = val;
+        });
+        Object.entries(patch.mentorshipChats || {}).forEach(([person, val]) => {
+          ensureEntry(person).mentorshipChats = val;
+        });
+        Object.entries(patch.simEvaluationsByPerson || {}).forEach(([person, val]) => {
+          ensureEntry(person).simEvaluations = val;
+        });
+        Object.entries(patch.simRespondedCasesByPerson || {}).forEach(([person, val]) => {
+          ensureEntry(person).simRespondedCases = val;
+        });
+
+        for (const [person, personPatch] of perPersonPatches.entries()) {
+          if (Object.keys(personPatch).length === 0) continue;
+          await saveCollaboratorRecordToFirestore(
+            person,
+            personPatch,
+            canWriteSettings,
+            activeCollaboratorRef.current
+          );
+        }
+      } catch (err) {
+        console.error('Erro ao sincronizar com a nuvem:', err);
+        if (options?.showErrorToast) {
+          showToast('Salvo localmente e no servidor. Reconecte sua conta Google se a nuvem falhar.');
+        }
+      }
+    },
+    [showToast]
+  );
 
   const [solDrawerForm, setSolDrawerForm] = useState<SolFormState | null>(null);
   const [crmNegPatientId, setCrmNegPatientId] = useState<string | null>(null);
@@ -539,21 +593,12 @@ export default function App() {
     patientId?: string;
   }>({ open: false });
 
-  const [toastMsg, setToastMsg] = useState<string | null>(null);
-  const toastTimerRef = useRef<number | null>(null);
-
   const [coachState, setCoachState] = useState<{
     active: boolean;
     steps: CoachStep[];
     index: number;
     doneMsg: string;
   }>({ active: false, steps: [], index: 0, doneMsg: '' });
-
-  const showToast = useCallback((msg: string) => {
-    setToastMsg(msg);
-    if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 3400);
-  }, []);
 
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
@@ -569,6 +614,22 @@ export default function App() {
       .then((r) => r.json())
       .then((d: { configured?: boolean }) => setAiConfigured(Boolean(d.configured)))
       .catch(() => setAiConfigured(false));
+  }, []);
+
+  const resolveDisplayKeyForCollaborator = useCallback((rawName: string): string => {
+    const clean = rawName.trim();
+    if (!clean) return 'Colaboradora';
+    if (isAdminCollaboratorName(clean)) {
+      const adm = ADMIN_DIRECTORY.find(
+        (a) =>
+          canonicalPersonKey(a.label) === canonicalPersonKey(clean) ||
+          a.aliases.some((al) => canonicalPersonKey(clean).includes(al))
+      );
+      return adm?.label || clean;
+    }
+    const targetKey = canonicalPersonKey(clean);
+    const match = collaboratorsRef.current.find((c) => canonicalPersonKey(c) === targetKey);
+    return match || clean;
   }, []);
 
   const applyRemotePortalData = useCallback(
@@ -736,9 +797,37 @@ export default function App() {
           return next;
         });
       }
+      const nextResetAtMap: Record<string, number> = { ...simResetAtRef.current };
+      Object.entries(data.simResetAtByPerson || {}).forEach(([person, ts]) => {
+        const key = canonicalPersonKey(person);
+        if (key && typeof ts === 'number' && ts > (nextResetAtMap[key] || 0)) {
+          nextResetAtMap[key] = ts;
+        }
+      });
+      Object.entries(data.traineeByPerson || {}).forEach(([person, val]) => {
+        const key = canonicalPersonKey(person);
+        if (key && typeof val?.simResetAt === 'number' && val.simResetAt > (nextResetAtMap[key] || 0)) {
+          nextResetAtMap[key] = val.simResetAt;
+        }
+      });
+      if (JSON.stringify(simResetAtRef.current) !== JSON.stringify(nextResetAtMap)) {
+        simResetAtRef.current = nextResetAtMap;
+        setSimResetAtByPerson(nextResetAtMap);
+        saveStorage('ct_sim_reset_at_v1', nextResetAtMap);
+      }
+
       if (data.traineeByPerson) {
         setTraineeByPerson((prev) => {
-          const next = { ...prev, ...data.traineeByPerson };
+          const next = { ...prev };
+          Object.entries(data.traineeByPerson || {}).forEach(([person, val]) => {
+            if (!val) return;
+            const targetKey = resolveDisplayKeyForCollaborator(person);
+            const existing =
+              canonicalMapMergeAll(next, targetKey, canonicalPersonKey, (acc, cur) =>
+                mergeTraineeProgress(acc, cur)
+              ) || undefined;
+            next[targetKey] = mergeTraineeProgress(existing, val);
+          });
           if (JSON.stringify(prev) === JSON.stringify(next)) return prev;
           saveStorage('ct_trn_by_person_v2', next);
           return next;
@@ -746,7 +835,18 @@ export default function App() {
       }
       if (data.reciclagemByPerson) {
         setReciclagemByPerson((prev) => {
-          const next = { ...prev, ...data.reciclagemByPerson };
+          const next = { ...prev };
+          Object.entries(data.reciclagemByPerson || {}).forEach(([person, val]) => {
+            if (!val) return;
+            const targetKey = resolveDisplayKeyForCollaborator(person);
+            const existing = canonicalMapMergeAll(
+              next,
+              targetKey,
+              canonicalPersonKey,
+              (acc, cur) => mergeReciclagemProgress(acc, cur)
+            );
+            next[targetKey] = mergeReciclagemProgress(existing, val);
+          });
           if (JSON.stringify(prev) === JSON.stringify(next)) return prev;
           saveStorage('ct_reciclagem_v1', next);
           return next;
@@ -754,7 +854,18 @@ export default function App() {
       }
       if (data.trilhaData) {
         setTrilhaData((prev) => {
-          const next = { ...prev, ...data.trilhaData };
+          const next = { ...prev };
+          Object.entries(data.trilhaData || {}).forEach(([person, val]) => {
+            if (!val) return;
+            const targetKey = resolveDisplayKeyForCollaborator(person);
+            const existing = canonicalMapMergeAll(
+              next,
+              targetKey,
+              canonicalPersonKey,
+              (acc, cur) => mergeTrilhaStore(acc, cur, ALL_TRILHA_ITEM_IDS)
+            );
+            next[targetKey] = mergeTrilhaStore(existing, val, ALL_TRILHA_ITEM_IDS);
+          });
           if (JSON.stringify(prev) === JSON.stringify(next)) return prev;
           saveStorage('ct_trilha_v1', next);
           return next;
@@ -762,7 +873,13 @@ export default function App() {
       }
       if (data.cronoRecords) {
         setCronoRecords((prev) => {
-          const next = { ...prev, ...data.cronoRecords };
+          const next = { ...prev };
+          Object.entries(data.cronoRecords || {}).forEach(([person, val]) => {
+            if (!val) return;
+            const targetKey = resolveDisplayKeyForCollaborator(person);
+            const merged = mergeCronoRecords(next[targetKey], val);
+            if (merged) next[targetKey] = merged;
+          });
           if (JSON.stringify(prev) === JSON.stringify(next)) return prev;
           saveStorage('ct_crono_v1', next);
           return next;
@@ -770,7 +887,10 @@ export default function App() {
       }
       if (data.mentorsByPerson) {
         setMentorsByPerson((prev) => {
-          const next = { ...prev, ...data.mentorsByPerson };
+          const next = { ...prev };
+          Object.entries(data.mentorsByPerson || {}).forEach(([person, val]) => {
+            if (val) next[resolveDisplayKeyForCollaborator(person)] = val;
+          });
           if (JSON.stringify(prev) === JSON.stringify(next)) return prev;
           saveStorage('ct_apad_mentors_v1', next);
           return next;
@@ -778,7 +898,12 @@ export default function App() {
       }
       if (data.mentorshipComments) {
         setMentorshipComments((prev) => {
-          const next = { ...prev, ...data.mentorshipComments };
+          const next = { ...prev };
+          Object.entries(data.mentorshipComments || {}).forEach(([person, val]) => {
+            if (!Array.isArray(val)) return;
+            const targetKey = resolveDisplayKeyForCollaborator(person);
+            next[targetKey] = mergeMentorshipComments(next[targetKey] || [], val);
+          });
           if (JSON.stringify(prev) === JSON.stringify(next)) return prev;
           saveStorage('ct_apad_v1', next);
           return next;
@@ -786,7 +911,12 @@ export default function App() {
       }
       if (data.mentorshipChats) {
         setMentorshipChats((prev) => {
-          const next = { ...prev, ...data.mentorshipChats };
+          const next = { ...prev };
+          Object.entries(data.mentorshipChats || {}).forEach(([person, val]) => {
+            if (!Array.isArray(val)) return;
+            const targetKey = resolveDisplayKeyForCollaborator(person);
+            next[targetKey] = mergeMentorshipChats(next[targetKey] || [], val);
+          });
           if (JSON.stringify(prev) === JSON.stringify(next)) return prev;
           saveStorage('ct_mchat_v1', next);
           return next;
@@ -795,51 +925,66 @@ export default function App() {
       if (data.simRespondedCasesByPerson) {
         const curTester = activeSimTesterRef.current;
         const curTesterKey = canonicalPersonKey(curTester);
-        const matchedEntry = Object.entries(data.simRespondedCasesByPerson).find(
-          ([person]) => person === curTester || canonicalPersonKey(person) === curTesterKey
-        );
-        const remoteForCurTester = matchedEntry?.[1];
+        const curTesterResetAt = nextResetAtMap[curTesterKey] || 0;
+        let matchedRemoteForCurTester: PatientCase[] | undefined;
+
         setSimRespondedCasesByPerson((prev) => {
           const next = { ...prev };
           Object.entries(data.simRespondedCasesByPerson || {}).forEach(([person, remoteList]) => {
             if (!Array.isArray(remoteList)) return;
+            const targetKey = resolveDisplayKeyForCollaborator(person);
+            const personResetAt = nextResetAtMap[canonicalPersonKey(targetKey)] || 0;
             const cleanedRemote = remoteList.map((c) =>
               c?.typing ? { ...c, typing: false } : c
             );
-            next[person] =
-              isAuthoritative || cleanedRemote.length === 0
-                ? cleanedRemote
-                : mergeRespondedCaseLists(prev[person] || [], cleanedRemote);
+            const existingLocal =
+              canonicalMapMergeAll(next, targetKey, canonicalPersonKey, (acc, cur) =>
+                mergeRespondedCaseLists(acc || [], cur, personResetAt)
+              ) || [];
+            const merged = mergeRespondedCaseLists(existingLocal, cleanedRemote, personResetAt);
+            next[targetKey] = merged;
+            if (targetKey === curTester || canonicalPersonKey(targetKey) === curTesterKey) {
+              matchedRemoteForCurTester = merged;
+            }
           });
           if (JSON.stringify(prev) === JSON.stringify(next)) return prev;
           saveStorage('ct_sim_chats_by_person_v1', next);
           return next;
         });
-        if (Array.isArray(remoteForCurTester)) {
+
+        if (Array.isArray(matchedRemoteForCurTester)) {
+          const remoteForCurTester = matchedRemoteForCurTester;
           if (isAuthoritative) {
             remoteChatsHydratedRef.current = true;
             setPatients((prev) => {
               let nextPatients: PatientCase[];
               if (remoteForCurTester.length === 0) {
-                const hasLocalResponded = prev.some((p) => getCollaboratorOpMessages(p.msgs).length > 0);
-                nextPatients = hasLocalResponded ? generatePatients(cfgRef.current) : prev;
+                const maxLocalTs = prev.reduce(
+                  (mx, p) => (hasCaseProgress(p) ? Math.max(mx, getCaseLastActivityTs(p)) : mx),
+                  0
+                );
+                const shouldClearLocal =
+                  curTesterResetAt > 0 && (maxLocalTs === 0 || maxLocalTs < curTesterResetAt);
+                nextPatients = shouldClearLocal ? generatePatients(cfgRef.current) : prev;
               } else {
                 nextPatients = overlaySavedPatients(prev, remoteForCurTester);
               }
-              const nextResponded = nextPatients.filter(
-                (p) => getCollaboratorOpMessages(p.msgs).length > 0
-              );
-              lastSavedSimSigRef.current = `${curTester}::${nextResponded
-                .map(
-                  (p) =>
-                    `${p.id}:${p.msgs.length}:${p.notas.length}:${p.atend}:${p.status}:${p.crm || ''}:${p.dept}`
-                )
-                .join('|')}`;
+              lastSavedSimSigRef.current = buildPatientSaveSignature(
+                nextPatients,
+                curTester
+              ).sig;
               return JSON.stringify(prev) === JSON.stringify(nextPatients) ? prev : nextPatients;
             });
           } else if (!remoteChatsHydratedRef.current && remoteForCurTester.length > 0) {
             remoteChatsHydratedRef.current = true;
-            setPatients((prev) => overlaySavedPatients(prev, remoteForCurTester));
+            setPatients((prev) => {
+              const nextPatients = overlaySavedPatients(prev, remoteForCurTester);
+              lastSavedSimSigRef.current = buildPatientSaveSignature(
+                nextPatients,
+                curTester
+              ).sig;
+              return JSON.stringify(prev) === JSON.stringify(nextPatients) ? prev : nextPatients;
+            });
           }
         }
       }
@@ -848,22 +993,10 @@ export default function App() {
           const next = { ...prev };
           Object.entries(data.simEvaluationsByPerson || {}).forEach(([person, remoteList]) => {
             if (!Array.isArray(remoteList)) return;
+            const targetKey = resolveDisplayKeyForCollaborator(person);
             const cleanRemote = filterValidEvaluations(remoteList);
-            if (isAuthoritative || cleanRemote.length === 0) {
-              next[person] = cleanRemote;
-              return;
-            }
-            const localList = filterValidEvaluations(prev[person] || []);
-            const seen = new Set(localList.map((e) => e.id));
-            const merged = [...localList];
-            cleanRemote.forEach((item) => {
-              if (item && !seen.has(item.id)) {
-                seen.add(item.id);
-                merged.push(item);
-              }
-            });
-            merged.sort((a, b) => a.evaluatedAt - b.evaluatedAt);
-            next[person] = merged;
+            const localList = filterValidEvaluations(next[targetKey] || []);
+            next[targetKey] = mergeSimEvaluations(localList, cleanRemote);
           });
           if (JSON.stringify(prev) === JSON.stringify(next)) return prev;
           saveStorage('ct_sim_evals_v1', next);
@@ -871,24 +1004,8 @@ export default function App() {
         });
       }
     },
-    []
+    [resolveDisplayKeyForCollaborator]
   );
-
-  const resolveDisplayKeyForCollaborator = useCallback((rawName: string): string => {
-    const clean = rawName.trim();
-    if (!clean) return 'Colaboradora';
-    if (isAdminCollaboratorName(clean)) {
-      const adm = ADMIN_DIRECTORY.find(
-        (a) =>
-          canonicalPersonKey(a.label) === canonicalPersonKey(clean) ||
-          a.aliases.some((al) => canonicalPersonKey(clean).includes(al))
-      );
-      return adm?.label || clean;
-    }
-    const targetKey = canonicalPersonKey(clean);
-    const match = collaboratorsRef.current.find((c) => canonicalPersonKey(c) === targetKey);
-    return match || clean;
-  }, []);
 
   const applyFirestoreSettings = useCallback(
     (settings: Partial<FirestorePortalSettingsDoc>) => {
@@ -926,6 +1043,7 @@ export default function App() {
       const chatsPatch: Record<string, MentorshipChatMsg[]> = {};
       const evalsPatch: Record<string, SimulationCaseEval[]> = {};
       const casesPatch: Record<string, PatientCase[]> = {};
+      const resetAtPatch: Record<string, number> = {};
       const discoveredCollabs: string[] = [];
       const removedKeys = new Set(
         (cfgRef.current.removedCollaborators || []).map((n) => canonicalPersonKey(n)).filter(Boolean)
@@ -933,32 +1051,69 @@ export default function App() {
 
       docs.forEach((docItem) => {
         const displayKey = resolveDisplayKeyForCollaborator(docItem.personName || docItem.personId);
-        if (!isAdminCollaboratorName(displayKey) && !removedKeys.has(canonicalPersonKey(displayKey))) {
+        const canonKey = canonicalPersonKey(displayKey);
+        if (!isAdminCollaboratorName(displayKey) && !removedKeys.has(canonKey)) {
           discoveredCollabs.push(displayKey);
         }
-        if (docItem.traineeProgress) traineePatch[displayKey] = docItem.traineeProgress;
-        if (docItem.reciclagemProgress) reciclagemPatch[displayKey] = docItem.reciclagemProgress;
-        if (docItem.trilha) trilhaPatch[displayKey] = docItem.trilha;
-        if (docItem.crono) cronoPatch[displayKey] = docItem.crono;
+        if (docItem.traineeProgress) {
+          traineePatch[displayKey] = traineePatch[displayKey]
+            ? mergeTraineeProgress(traineePatch[displayKey], docItem.traineeProgress)
+            : docItem.traineeProgress;
+          if (typeof docItem.traineeProgress.simResetAt === 'number' && docItem.traineeProgress.simResetAt > (resetAtPatch[canonKey] || 0)) {
+            resetAtPatch[canonKey] = docItem.traineeProgress.simResetAt;
+          }
+        }
+        if (docItem.reciclagemProgress) {
+          reciclagemPatch[displayKey] = reciclagemPatch[displayKey]
+            ? mergeReciclagemProgress(reciclagemPatch[displayKey], docItem.reciclagemProgress)
+            : docItem.reciclagemProgress;
+        }
+        if (docItem.trilha) {
+          trilhaPatch[displayKey] = trilhaPatch[displayKey]
+            ? mergeTrilhaStore(trilhaPatch[displayKey], docItem.trilha, ALL_TRILHA_ITEM_IDS)
+            : docItem.trilha;
+        }
+        if (docItem.crono) {
+          const mergedCrono = mergeCronoRecords(cronoPatch[displayKey], docItem.crono);
+          if (mergedCrono) cronoPatch[displayKey] = mergedCrono;
+        }
         if (docItem.mentorName) mentorsPatch[displayKey] = docItem.mentorName;
-        if (docItem.subsector) subsectorsPatch[canonicalPersonKey(displayKey)] = docItem.subsector;
+        if (docItem.subsector) subsectorsPatch[canonKey] = docItem.subsector;
         if (Array.isArray(docItem.mentorshipComments)) {
-          commentsPatch[displayKey] = docItem.mentorshipComments;
+          commentsPatch[displayKey] = mergeMentorshipComments(
+            commentsPatch[displayKey] || [],
+            docItem.mentorshipComments
+          );
         }
         if (Array.isArray(docItem.mentorshipChats)) {
-          chatsPatch[displayKey] = docItem.mentorshipChats;
+          chatsPatch[displayKey] = mergeMentorshipChats(
+            chatsPatch[displayKey] || [],
+            docItem.mentorshipChats
+          );
         }
         if (Array.isArray(docItem.simEvaluations)) {
-          evalsPatch[displayKey] = filterValidEvaluations(docItem.simEvaluations);
+          evalsPatch[displayKey] = mergeSimEvaluations(
+            evalsPatch[displayKey] || [],
+            docItem.simEvaluations
+          );
         }
         if (Array.isArray(docItem.simRespondedCases)) {
-          casesPatch[displayKey] = docItem.simRespondedCases;
+          const personResetAt = Math.max(
+            resetAtPatch[canonKey] || 0,
+            simResetAtRef.current[canonKey] || 0
+          );
+          casesPatch[displayKey] = mergeRespondedCaseLists(
+            casesPatch[displayKey] || [],
+            docItem.simRespondedCases,
+            personResetAt
+          );
         }
       });
 
       applyRemotePortalData(
         {
           ...(discoveredCollabs.length ? { customCollaborators: discoveredCollabs } : {}),
+          ...(Object.keys(resetAtPatch).length ? { simResetAtByPerson: resetAtPatch } : {}),
           ...(Object.keys(traineePatch).length ? { traineeByPerson: traineePatch } : {}),
           ...(Object.keys(reciclagemPatch).length ? { reciclagemByPerson: reciclagemPatch } : {}),
           ...(Object.keys(trilhaPatch).length ? { trilhaData: trilhaPatch } : {}),
@@ -985,25 +1140,24 @@ export default function App() {
   );
 
   const refreshSharedContent = useCallback(async () => {
-    if (isSignedInVerifiedUser()) {
-      try {
-        const { settings, records } = await fetchAllFirestoreSnapshot(hasVerifiedAdminRef.current);
-        if (settings) applyFirestoreSettings(settings);
-        if (records.length) applyFirestoreCollaboratorDocs(records);
-        return;
-      } catch {
-        // fallback below if Firestore read fails
-      }
-    }
-
     try {
-      const r = await fetch('/api/shared/content');
+      const r = await fetch('/api/shared/content', { cache: 'no-store' });
       if (r.ok) {
         const data = (await r.json()) as SharedPortalContent;
         applyRemotePortalData(data);
       }
     } catch {
       // ignore offline refresh errors
+    }
+
+    if (isSignedInVerifiedUser()) {
+      try {
+        const { settings, records } = await fetchAllFirestoreSnapshot(hasVerifiedAdminRef.current);
+        if (settings) applyFirestoreSettings(settings);
+        if (records.length) applyFirestoreCollaboratorDocs(records);
+      } catch {
+        // ignore Firestore read error if local/server succeeded
+      }
     }
   }, [applyFirestoreCollaboratorDocs, applyFirestoreSettings, applyRemotePortalData]);
 
@@ -1024,10 +1178,64 @@ export default function App() {
       if (verifiedAdmin) {
         await ensureAdminUserDoc(googleUser.uid, googleUser.email, adminLabel);
       }
+      let serverContent: SharedPortalContent = {};
+      try {
+        const r = await fetch('/api/shared/content', { cache: 'no-store' });
+        if (r.ok) {
+          serverContent = (await r.json()) as SharedPortalContent;
+          if (active) applyRemotePortalData(serverContent);
+        }
+      } catch {
+        // ignore server fetch errors
+      }
+      if (!active) return;
+
+      const curLocal = localSnapshotRef.current;
+      const mergedTrilha: Record<string, TrilhaStore> = { ...(curLocal.trilhaData || {}) };
+      Object.entries(serverContent.trilhaData || {}).forEach(([k, v]) => {
+        mergedTrilha[k] = mergeTrilhaStore(mergedTrilha[k], v, ALL_TRILHA_ITEM_IDS);
+      });
+      const mergedTrainee: Record<string, TraineeProgressStore> = {
+        ...(curLocal.traineeByPerson || {}),
+      };
+      Object.entries(serverContent.traineeByPerson || {}).forEach(([k, v]) => {
+        mergedTrainee[k] = mergeTraineeProgress(mergedTrainee[k], v);
+      });
+      const mergedReciclagem: Record<string, ReciclagemPersonProgress> = {
+        ...(curLocal.reciclagemByPerson || {}),
+      };
+      Object.entries(serverContent.reciclagemByPerson || {}).forEach(([k, v]) => {
+        mergedReciclagem[k] = mergeReciclagemProgress(mergedReciclagem[k], v);
+      });
+      const mergedCases: Record<string, PatientCase[]> = {
+        ...(curLocal.simRespondedCasesByPerson || {}),
+      };
+      Object.entries(serverContent.simRespondedCasesByPerson || {}).forEach(([k, v]) => {
+        const resetAt = Math.max(
+          simResetAtRef.current[canonicalPersonKey(k)] || 0,
+          serverContent.simResetAtByPerson?.[canonicalPersonKey(k)] || 0
+        );
+        mergedCases[k] = mergePatientCaseLists(mergedCases[k] || [], v, resetAt);
+      });
+      const mergedEvals: Record<string, SimulationCaseEval[]> = {
+        ...(curLocal.simEvaluationsByPerson || {}),
+      };
+      Object.entries(serverContent.simEvaluationsByPerson || {}).forEach(([k, v]) => {
+        mergedEvals[k] = mergeSimEvaluations(mergedEvals[k] || [], v);
+      });
+
       await migrateMissingLocalDataToFirestore({
         isAdminUser: verifiedAdmin,
         activeSelfName: activeCollaboratorRef.current,
-        localSnapshot: localSnapshotRef.current,
+        localSnapshot: {
+          ...serverContent,
+          ...curLocal,
+          trilhaData: mergedTrilha,
+          traineeByPerson: mergedTrainee,
+          reciclagemByPerson: mergedReciclagem,
+          simRespondedCasesByPerson: mergedCases,
+          simEvaluationsByPerson: mergedEvals,
+        },
       });
       if (!active) return;
       unsubFirestore = subscribeToPortalFirestore({
@@ -1049,6 +1257,7 @@ export default function App() {
     googleUser?.uid,
     googleUser?.email,
     googleUser?.displayName,
+    applyRemotePortalData,
     applyFirestoreSettings,
     applyFirestoreCollaboratorDocs,
   ]);
@@ -1123,59 +1332,116 @@ export default function App() {
   }, [isAdmin, refreshSharedContent]);
 
   const prevTesterRef = useRef<string>(activeSimTesterName);
+  const patientsTesterRef = useRef<string>(activeSimTesterName);
   const lastSavedSimSigRef = useRef<string>('');
+  const pendingSimSyncRef = useRef<Partial<SharedPortalContent> | null>(null);
 
   useEffect(() => {
     if (prevTesterRef.current === activeSimTesterName) return;
+    if (pendingSimSyncRef.current) {
+      const flushPatch = pendingSimSyncRef.current;
+      pendingSimSyncRef.current = null;
+      void persistSharedContent(flushPatch, { keepalive: true });
+    }
     prevTesterRef.current = activeSimTesterName;
+    patientsTesterRef.current = activeSimTesterName;
     lastSavedSimSigRef.current = '';
     const fresh = generatePatients(cfg);
-    const savedForTester = simRespondedCasesByPerson[activeSimTesterName] || [];
+    const savedForTester =
+      canonicalMapMergeAll(
+        simRespondedCasesByPerson,
+        activeSimTesterName,
+        canonicalPersonKey,
+        (acc, cur) =>
+          mergeRespondedCaseLists(
+            acc || [],
+            cur,
+            simResetAtRef.current[canonicalPersonKey(activeSimTesterName)] || 0
+          )
+      ) || [];
     const nextPatients = overlaySavedPatients(fresh, savedForTester);
+    lastSavedSimSigRef.current = buildPatientSaveSignature(nextPatients, activeSimTesterName).sig;
     setPatients(nextPatients);
     setConsultations(generateConsultations(nextPatients));
-  }, [activeSimTesterName, cfg, simRespondedCasesByPerson]);
+  }, [activeSimTesterName, cfg, simRespondedCasesByPerson, persistSharedContent]);
 
   useEffect(() => {
-    const responded = patients.filter((p) => getCollaboratorOpMessages(p.msgs).length > 0);
-    if (!responded.length) return;
-    const sig = `${activeSimTesterName}::${responded
-      .map(
-        (p) =>
-          `${p.id}:${p.msgs.length}:${p.notas.length}:${p.atend}:${p.status}:${p.crm || ''}:${p.dept}`
-      )
-      .join('|')}`;
-    if (sig === lastSavedSimSigRef.current) return;
+    if (patientsTesterRef.current !== activeSimTesterName) return;
+    const { activeCases, sig } = buildPatientSaveSignature(patients, activeSimTesterName);
+    if (!activeCases.length || sig === lastSavedSimSigRef.current) return;
 
-    const respondedClean = responded.map((p) =>
-      p.typing ? { ...p, typing: false } : p
-    );
+    const nowTs = Date.now();
+    const cleanedCases = activeCases.map((p) => ({
+      ...(p.typing ? { ...p, typing: false } : p),
+      updatedAt: p.updatedAt || nowTs,
+    }));
+
+    lastSavedSimSigRef.current = sig;
+    setSimRespondedCasesByPerson((prev) => {
+      const nextMap = { ...prev, [activeSimTesterName]: cleanedCases };
+      saveStorage('ct_sim_chats_by_person_v1', nextMap);
+      return nextMap;
+    });
+
+    const patch: Partial<SharedPortalContent> = {
+      simRespondedCasesByPerson: { [activeSimTesterName]: cleanedCases },
+    };
+    pendingSimSyncRef.current = patch;
     const timer = window.setTimeout(() => {
-      lastSavedSimSigRef.current = sig;
-      setSimRespondedCasesByPerson((prev) => {
-        const nextMap = { ...prev, [activeSimTesterName]: respondedClean };
-        saveStorage('ct_sim_chats_by_person_v1', nextMap);
-        return nextMap;
-      });
-      void persistSharedContent({
-        simRespondedCasesByPerson: { [activeSimTesterName]: respondedClean },
-      });
-    }, 120);
+      if (pendingSimSyncRef.current === patch) {
+        pendingSimSyncRef.current = null;
+      }
+      void persistSharedContent(patch);
+    }, 180);
     return () => window.clearTimeout(timer);
   }, [patients, activeSimTesterName, persistSharedContent]);
 
+  useEffect(() => {
+    const flushPending = () => {
+      if (!pendingSimSyncRef.current) return;
+      const patch = pendingSimSyncRef.current;
+      pendingSimSyncRef.current = null;
+      void persistSharedContent(patch, { keepalive: true });
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flushPending();
+    };
+    window.addEventListener('pagehide', flushPending);
+    window.addEventListener('beforeunload', flushPending);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('pagehide', flushPending);
+      window.removeEventListener('beforeunload', flushPending);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [persistSharedContent]);
+
   const activeProgress: TraineeProgressStore =
-    traineeByPerson[activeCollaborator] || EMPTY_TRAINEE_PROGRESS();
+    canonicalMapMergeAll(traineeByPerson, activeCollaborator, canonicalPersonKey, (acc, cur) =>
+      mergeTraineeProgress(acc, cur)
+    ) || EMPTY_TRAINEE_PROGRESS();
+
+  const activeTrilha: TrilhaStore | undefined = canonicalMapMergeAll(
+    trilhaData,
+    activeCollaborator,
+    canonicalPersonKey,
+    (acc, cur) => mergeTrilhaStore(acc, cur, ALL_TRILHA_ITEM_IDS)
+  );
 
   const traineeSummary = useMemo(
-    () => computeTraineeSummary(activeProgress, trilhaData[activeCollaborator]),
-    [activeProgress, trilhaData, activeCollaborator]
+    () => computeTraineeSummary(activeProgress, activeTrilha),
+    [activeProgress, activeTrilha]
   );
 
   const activeReciclagemStatus = useMemo(
     () =>
       computeReciclagemStatus(
-        reciclagemByPerson[activeCollaborator] || EMPTY_RECICLAGEM_PROGRESS(activeCollaborator)
+        canonicalMapMergeAll(
+          reciclagemByPerson,
+          activeCollaborator,
+          canonicalPersonKey,
+          (acc, cur) => mergeReciclagemProgress(acc, cur)
+        ) || EMPTY_RECICLAGEM_PROGRESS(activeCollaborator)
       ),
     [reciclagemByPerson, activeCollaborator]
   );
@@ -1563,18 +1829,52 @@ export default function App() {
     (targetPersonArg?: string) => {
       const targetPerson =
         typeof targetPersonArg === 'string' && targetPersonArg.trim()
-          ? targetPersonArg
+          ? resolveDisplayKeyForCollaborator(targetPersonArg)
           : activeSimTesterName;
+      const canonKey = canonicalPersonKey(targetPerson);
+      const resetNow = Date.now();
+
+      const nextResetMap = { ...simResetAtRef.current, [canonKey]: resetNow };
+      simResetAtRef.current = nextResetMap;
+      setSimResetAtByPerson(nextResetMap);
+      saveStorage('ct_sim_reset_at_v1', nextResetMap);
+
       setSimRespondedCasesByPerson((prev) => {
         const nextMap = { ...prev, [targetPerson]: [] };
         saveStorage('ct_sim_chats_by_person_v1', nextMap);
         return nextMap;
       });
-      void persistSharedContent({ simRespondedCasesByPerson: { [targetPerson]: [] } });
+
+      let updatedTraineeSnapshot: TraineeProgressStore | undefined;
+      setTraineeByPerson((prev) => {
+        const cur =
+          canonicalMapMergeAll(prev, targetPerson, canonicalPersonKey, (acc, item) =>
+            mergeTraineeProgress(acc, item)
+          ) || EMPTY_TRAINEE_PROGRESS();
+        updatedTraineeSnapshot = { ...cur, simResetAt: resetNow };
+        const nextMap = { ...prev, [targetPerson]: updatedTraineeSnapshot };
+        saveStorage('ct_trn_by_person_v2', nextMap);
+        return nextMap;
+      });
+
+      if (pendingSimSyncRef.current) {
+        pendingSimSyncRef.current = null;
+      }
+
+      void persistSharedContent(
+        {
+          simRespondedCasesByPerson: { [targetPerson]: [] },
+          simResetAtByPerson: { [canonKey]: resetNow },
+          ...(updatedTraineeSnapshot
+            ? { traineeByPerson: { [targetPerson]: updatedTraineeSnapshot } }
+            : {}),
+        },
+        { keepalive: true }
+      );
 
       if (targetPerson === activeSimTesterName) {
-        lastSavedSimSigRef.current = `${targetPerson}::`;
         const freshPatients = generatePatients(cfg);
+        lastSavedSimSigRef.current = `${targetPerson}::`;
         setPatients(freshPatients);
         setConsultations(generateConsultations(freshPatients));
         setListTab('abertos');
@@ -1591,7 +1891,14 @@ export default function App() {
       }
       showToast(`Simulações de ${targetPerson} resetadas — chats voltaram ao início.`);
     },
-    [activeSimTesterName, cfg, deptFilter, persistSharedContent, showToast]
+    [
+      activeSimTesterName,
+      cfg,
+      deptFilter,
+      persistSharedContent,
+      resolveDisplayKeyForCollaborator,
+      showToast,
+    ]
   );
 
   const handleResetSinglePatient = useCallback(
@@ -2856,12 +3163,27 @@ export default function App() {
           {view === 'trilha' && (
             <IntegrationTrackView
               cfg={cfg}
+              collaborators={collaborators}
               trilhaData={trilhaData}
               onUpdateTrilha={(person, next) => {
-                const updated = { ...trilhaData, [person]: next };
-                setTrilhaData(updated);
-                saveStorage('ct_trilha_v1', updated);
-                void persistSharedContent({ trilhaData: { [person]: next } });
+                const targetKey = resolveDisplayKeyForCollaborator(person);
+                let mergedForSync = next;
+                setTrilhaData((prev) => {
+                  const existing = canonicalMapMergeAll(
+                    prev,
+                    targetKey,
+                    canonicalPersonKey,
+                    (acc, cur) => mergeTrilhaStore(acc, cur, ALL_TRILHA_ITEM_IDS)
+                  );
+                  mergedForSync = mergeTrilhaStore(existing, next, ALL_TRILHA_ITEM_IDS);
+                  const updated = { ...prev, [targetKey]: mergedForSync };
+                  saveStorage('ct_trilha_v1', updated);
+                  return updated;
+                });
+                void persistSharedContent(
+                  { trilhaData: { [targetKey]: mergedForSync } },
+                  { keepalive: true, showErrorToast: true }
+                );
               }}
               isAdmin={isAdmin}
               traineeName={activeCollaborator}
@@ -2876,10 +3198,16 @@ export default function App() {
               onUpdateConfig={handleUpdateConfig}
               records={cronoRecords}
               onSaveRecord={(person, rec) => {
-                const updated = { ...cronoRecords, [person]: rec };
-                setCronoRecords(updated);
-                saveStorage('ct_crono_v1', updated);
-                void persistSharedContent({ cronoRecords: { [person]: rec } });
+                const targetKey = resolveDisplayKeyForCollaborator(person);
+                setCronoRecords((prev) => {
+                  const updated = { ...prev, [targetKey]: rec };
+                  saveStorage('ct_crono_v1', updated);
+                  return updated;
+                });
+                void persistSharedContent(
+                  { cronoRecords: { [targetKey]: rec } },
+                  { keepalive: true }
+                );
               }}
               isAdmin={isAdmin}
               traineeName={activeCollaborator}
@@ -2899,43 +3227,60 @@ export default function App() {
               onChangeMemberSubsector={handleChangeMemberSubsector}
               mentorsByPerson={mentorsByPerson}
               onChangeMentor={(personKey, mentorName) => {
-                const updated = { ...mentorsByPerson, [personKey]: mentorName };
-                setMentorsByPerson(updated);
-                saveStorage('ct_apad_mentors_v1', updated);
+                setMentorsByPerson((prev) => {
+                  const updated = { ...prev, [personKey]: mentorName };
+                  saveStorage('ct_apad_mentors_v1', updated);
+                  return updated;
+                });
                 void persistSharedContent({ mentorsByPerson: { [personKey]: mentorName } });
               }}
               commentsByPerson={mentorshipComments}
               onAddComment={(key, comment) => {
-                const nextList = [comment, ...(mentorshipComments[key] || [])];
-                const updated = {
-                  ...mentorshipComments,
-                  [key]: nextList,
-                };
-                setMentorshipComments(updated);
-                saveStorage('ct_apad_v1', updated);
-                void persistSharedContent({ mentorshipComments: { [key]: nextList } });
+                let nextList: MentorshipComment[] = [comment];
+                setMentorshipComments((prev) => {
+                  nextList = [comment, ...(prev[key] || [])];
+                  const updated = {
+                    ...prev,
+                    [key]: nextList,
+                  };
+                  saveStorage('ct_apad_v1', updated);
+                  return updated;
+                });
+                void persistSharedContent(
+                  { mentorshipComments: { [key]: nextList } },
+                  { keepalive: true }
+                );
               }}
               onDeleteComment={(key, cid) => {
-                const nextList = (mentorshipComments[key] || []).filter((c) => c.id !== cid);
-                const updated = {
-                  ...mentorshipComments,
-                  [key]: nextList,
-                };
-                setMentorshipComments(updated);
-                saveStorage('ct_apad_v1', updated);
+                let nextList: MentorshipComment[] = [];
+                setMentorshipComments((prev) => {
+                  nextList = (prev[key] || []).filter((c) => c.id !== cid);
+                  const updated = {
+                    ...prev,
+                    [key]: nextList,
+                  };
+                  saveStorage('ct_apad_v1', updated);
+                  return updated;
+                });
                 void persistSharedContent({ mentorshipComments: { [key]: nextList } });
                 showToast('Comentário removido.');
               }}
               chatsByPerson={mentorshipChats}
               onSendChatMsg={(key, msg) => {
-                const nextList = [...(mentorshipChats[key] || []), msg];
-                const updated = {
-                  ...mentorshipChats,
-                  [key]: nextList,
-                };
-                setMentorshipChats(updated);
-                saveStorage('ct_mchat_v1', updated);
-                void persistSharedContent({ mentorshipChats: { [key]: nextList } });
+                let nextList: MentorshipChatMsg[] = [msg];
+                setMentorshipChats((prev) => {
+                  nextList = [...(prev[key] || []), msg];
+                  const updated = {
+                    ...prev,
+                    [key]: nextList,
+                  };
+                  saveStorage('ct_mchat_v1', updated);
+                  return updated;
+                });
+                void persistSharedContent(
+                  { mentorshipChats: { [key]: nextList } },
+                  { keepalive: true }
+                );
               }}
               onOpenQuickSim={handleOpenQuickSim}
               onToast={showToast}

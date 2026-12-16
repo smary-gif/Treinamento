@@ -203,6 +203,7 @@ export interface PatientCase {
   medMsgs: string[];
   sol?: SolicitationRecord;
   scriptIdx?: Record<string, number>;
+  updatedAt?: number;
 }
 
 export interface ConsultationRow {
@@ -261,6 +262,7 @@ export interface TraineeProgressStore {
   simSignals: Record<string, boolean>;
   aiCasesEvaluated?: number;
   aiCasesApproved?: number;
+  simResetAt?: number;
 }
 
 export interface TraineeSummary {
@@ -414,6 +416,12 @@ export interface TrilhaStore {
   items: Record<string, boolean>;
   quiz: Record<string, number>;
   valid: Record<string, { by: string; at: number }>;
+  updatedAt?: number;
+  itemsUpdatedAt?: number;
+  validUpdatedAt?: number;
+  completedAt?: number;
+  completedBy?: string;
+  lastQuizAnswers?: Record<string, Record<number, number>>;
 }
 
 export interface SimulationCriterionResult {
@@ -479,5 +487,6 @@ export interface SharedPortalContent {
   customCollaborators?: string[];
   simEvaluationsByPerson?: Record<string, SimulationCaseEval[]>;
   simRespondedCasesByPerson?: Record<string, PatientCase[]>;
+  simResetAtByPerson?: Record<string, number>;
   updatedAt?: number;
 }

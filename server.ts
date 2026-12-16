@@ -5,6 +5,18 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import { canonicalPersonKey, TRILHA_STAGES } from './src/data/defaults';
+import type { SharedPortalContent } from './src/types';
+import {
+  mergeCronoRecords,
+  mergeMentorshipChats,
+  mergeMentorshipComments,
+  mergePatientCaseLists,
+  mergeReciclagemProgress,
+  mergeSimEvaluations,
+  mergeTraineeProgress,
+  mergeTrilhaStore,
+} from './src/utils/persistenceMerge';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -378,64 +390,138 @@ async function startServer() {
     try {
       fs.mkdirSync(SHARED_MEDIA_DIR, { recursive: true });
       const existing = fs.existsSync(SHARED_CONTENT_FILE)
-        ? (JSON.parse(fs.readFileSync(SHARED_CONTENT_FILE, 'utf-8')) as Record<string, unknown>)
-        : {};
-      const incoming = (req.body || {}) as Record<string, unknown>;
+        ? (JSON.parse(fs.readFileSync(SHARED_CONTENT_FILE, 'utf-8')) as SharedPortalContent)
+        : ({} as SharedPortalContent);
+      const incoming = (req.body || {}) as SharedPortalContent;
 
-      const mergeRecordField = (field: string) => {
-        const prevObj =
-          existing[field] && typeof existing[field] === 'object'
-            ? (existing[field] as Record<string, unknown>)
-            : undefined;
-        const nextObj =
-          incoming[field] && typeof incoming[field] === 'object'
-            ? (incoming[field] as Record<string, unknown>)
-            : undefined;
-        if (!prevObj && !nextObj) return undefined;
-        return { ...(prevObj || {}), ...(nextObj || {}) };
-      };
-
-      const hasIncomingCustom = Array.isArray(incoming.customCollaborators);
-      const prevCustom = Array.isArray(existing.customCollaborators)
-        ? (existing.customCollaborators as string[])
-        : [];
-      const nextCustom = hasIncomingCustom
-        ? (incoming.customCollaborators as string[])
-        : prevCustom;
-      const mergedCustom =
-        hasIncomingCustom || prevCustom.length
-          ? Array.from(new Set(nextCustom))
-          : undefined;
-
-      const merged: Record<string, unknown> = {
+      const merged: SharedPortalContent = {
         ...existing,
         ...incoming,
         updatedAt: Date.now(),
       };
 
-      for (const field of [
-        'teamSubsectors',
-        'opsAccessOverrides',
-        'reciclagemAccessOverrides',
-        'recSimAccessOverrides',
-        'traineeByPerson',
-        'reciclagemByPerson',
-        'trilhaData',
-        'cronoRecords',
-        'mentorsByPerson',
-        'simEvaluationsByPerson',
-        'simRespondedCasesByPerson',
-        'mentorshipComments',
-        'mentorshipChats',
-      ]) {
-        const m = mergeRecordField(field);
-        if (m !== undefined) merged[field] = m;
-      }
-      if (mergedCustom !== undefined) {
-        merged.customCollaborators = mergedCustom;
+      const mergeFlatRecord = <T>(
+        prevRec?: Record<string, T>,
+        nextRec?: Record<string, T>
+      ): Record<string, T> | undefined => {
+        if (!prevRec && !nextRec) return undefined;
+        return { ...(prevRec || {}), ...(nextRec || {}) };
+      };
+
+      const mergeResetMap = mergeFlatRecord(existing.simResetAtByPerson, incoming.simResetAtByPerson);
+      if (mergeResetMap) merged.simResetAtByPerson = mergeResetMap;
+
+      const findCanonicalEntries = <T>(
+        rec: Record<string, T> | undefined,
+        personKey: string
+      ): Array<[string, T]> => {
+        if (!rec) return [];
+        const canon = canonicalPersonKey(personKey);
+        return Object.entries(rec).filter(
+          ([k, v]) => v !== undefined && (k === personKey || (canon && canonicalPersonKey(k) === canon))
+        );
+      };
+
+      const mergePersonMap = <T>(
+        prevMap: Record<string, T> | undefined,
+        nextMap: Record<string, T> | undefined,
+        mergeFn: (a: T | undefined, b: T, personName: string) => T
+      ): Record<string, T> | undefined => {
+        if (!prevMap && !nextMap) return undefined;
+        const out: Record<string, T> = { ...(prevMap || {}) };
+        if (nextMap) {
+          for (const [person, val] of Object.entries(nextMap)) {
+            if (val === undefined) continue;
+            const canon = canonicalPersonKey(person);
+            const matchedPrevKey =
+              Object.keys(out).find((k) => k === person || (canon && canonicalPersonKey(k) === canon)) ||
+              person;
+            out[matchedPrevKey] = mergeFn(out[matchedPrevKey], val, matchedPrevKey);
+          }
+        }
+        return out;
+      };
+
+      const subMap = mergeFlatRecord(existing.teamSubsectors, incoming.teamSubsectors);
+      if (subMap) merged.teamSubsectors = subMap;
+      const opsMap = mergeFlatRecord(existing.opsAccessOverrides, incoming.opsAccessOverrides);
+      if (opsMap) merged.opsAccessOverrides = opsMap;
+      const recLockMap = mergeFlatRecord(existing.reciclagemAccessOverrides, incoming.reciclagemAccessOverrides);
+      if (recLockMap) merged.reciclagemAccessOverrides = recLockMap;
+      const recSimLockMap = mergeFlatRecord(existing.recSimAccessOverrides, incoming.recSimAccessOverrides);
+      if (recSimLockMap) merged.recSimAccessOverrides = recSimLockMap;
+      const mentorMap = mergeFlatRecord(existing.mentorsByPerson, incoming.mentorsByPerson);
+      if (mentorMap) merged.mentorsByPerson = mentorMap;
+
+      const allTrilhaItemIds = TRILHA_STAGES.flatMap((s) => s.items.map(([id]) => id));
+      const mergedTrilha = mergePersonMap(existing.trilhaData, incoming.trilhaData, (a, b) =>
+        mergeTrilhaStore(a, b, allTrilhaItemIds)
+      );
+      if (mergedTrilha) merged.trilhaData = mergedTrilha;
+
+      const mergedTrainee = mergePersonMap(existing.traineeByPerson, incoming.traineeByPerson, (a, b) =>
+        mergeTraineeProgress(a, b)
+      );
+      if (mergedTrainee) merged.traineeByPerson = mergedTrainee;
+
+      const mergedRec = mergePersonMap(existing.reciclagemByPerson, incoming.reciclagemByPerson, (a, b) =>
+        mergeReciclagemProgress(a, b)
+      );
+      if (mergedRec) merged.reciclagemByPerson = mergedRec;
+
+      const mergedCrono = mergePersonMap(existing.cronoRecords, incoming.cronoRecords, (a, b) =>
+        mergeCronoRecords(a, b) || b
+      );
+      if (mergedCrono) merged.cronoRecords = mergedCrono;
+
+      const mergedComments = mergePersonMap(existing.mentorshipComments, incoming.mentorshipComments, (a, b) =>
+        mergeMentorshipComments(a, b)
+      );
+      if (mergedComments) merged.mentorshipComments = mergedComments;
+
+      const mergedChats = mergePersonMap(existing.mentorshipChats, incoming.mentorshipChats, (a, b) =>
+        mergeMentorshipChats(a, b)
+      );
+      if (mergedChats) merged.mentorshipChats = mergedChats;
+
+      const mergedEvals = mergePersonMap(existing.simEvaluationsByPerson, incoming.simEvaluationsByPerson, (a, b) =>
+        mergeSimEvaluations(a, b)
+      );
+      if (mergedEvals) merged.simEvaluationsByPerson = mergedEvals;
+
+      const mergedCases = mergePersonMap(
+        existing.simRespondedCasesByPerson,
+        incoming.simRespondedCasesByPerson,
+        (a, b, personName) => {
+          const resetEntries = findCanonicalEntries(merged.simResetAtByPerson, personName);
+          const traineeEntries = findCanonicalEntries(merged.traineeByPerson, personName);
+          const resetAt = Math.max(
+            0,
+            ...resetEntries.map(([, ts]) => ts || 0),
+            ...traineeEntries.map(([, tr]) => tr?.simResetAt || 0)
+          );
+          const explicitResetNow =
+            Array.isArray(b) &&
+            b.length === 0 &&
+            findCanonicalEntries(incoming.simResetAtByPerson, personName).length > 0;
+          if (explicitResetNow) {
+            return [];
+          }
+          return mergePatientCaseLists(a || [], Array.isArray(b) ? b : [], resetAt);
+        }
+      );
+      if (mergedCases) merged.simRespondedCasesByPerson = mergedCases;
+
+      const hasIncomingCustom = Array.isArray(incoming.customCollaborators);
+      const prevCustom = Array.isArray(existing.customCollaborators) ? existing.customCollaborators : [];
+      const nextCustom = hasIncomingCustom ? incoming.customCollaborators! : prevCustom;
+      if (hasIncomingCustom || prevCustom.length) {
+        merged.customCollaborators = Array.from(new Set(nextCustom));
       }
 
-      fs.writeFileSync(SHARED_CONTENT_FILE, JSON.stringify(merged, null, 2), 'utf-8');
+      const tmpFile = `${SHARED_CONTENT_FILE}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmpFile, JSON.stringify(merged, null, 2), 'utf-8');
+      fs.renameSync(tmpFile, SHARED_CONTENT_FILE);
       res.json(merged);
     } catch {
       res.status(500).json({ error: 'Não foi possível salvar os conteúdos compartilhados no servidor.' });
